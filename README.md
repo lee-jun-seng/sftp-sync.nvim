@@ -2,7 +2,7 @@
 
 Sync files with an SFTP server from Neovim, without overwriting other people's changes.
 
-It is made for a development server whose folder is shared by several people. Before it replaces or deletes a file there,
+It is made for a development server whose folder several people share. Before it replaces or deletes a file there,
 it reads the server's copy. If somebody else changed that copy, it stops and shows both versions side by side.
 
 It reads the same `.vscode/sftp.json` as the VS Code SFTP extension, so there is nothing new to configure in a project.
