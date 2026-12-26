@@ -53,17 +53,25 @@ function M.ever_tracked(project, rel)
   return ok and vim.trim(commit) ~= ""
 end
 
+-- Where the current branch started. A repository can have several long-lived branches, and the default one is not
+-- always the one that work starts from, so take the closest.
 local function fork_point(project)
+  local closest, fewest
   for _, ref in ipairs({ "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master",
     "refs/heads/main", "refs/heads/master" }) do
-    if git(project, { "rev-parse", "-q", "--verify", ref .. "^{commit}" }) then
-      local ok, base = git(project, { "merge-base", "HEAD", ref })
-      return ok and vim.trim(base) or nil
+    local ok, base = git(project, { "merge-base", "HEAD", ref })
+    if ok then
+      base = vim.trim(base)
+      local counted, count = git(project, { "rev-list", "--count", base .. "..HEAD" })
+      count = counted and tonumber(vim.trim(count)) or math.huge
+      if not fewest or count < fewest then closest, fewest = base, count end
     end
   end
+  return closest
 end
 
---- Files with uncommitted changes, and files changed by this branch's own commits.
+--- Files with uncommitted changes, and files changed by the user's own commits on this branch. Colleagues' commits
+--- that came in with a merge are left out: sending those is up to them.
 --- Returns rel -> true and the commit where the branch started.
 function M.changed(project)
   local ok, out, err = git(project, { "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", "." })
@@ -78,9 +86,19 @@ function M.changed(project)
   end
   local base = fork_point(project)
   if base then
-    local listed, names = git(project, { "diff", "--name-only", "-z", "--no-renames", "--relative", base, "HEAD" })
-    if listed then
-      for _, path in ipairs(split0(names)) do files[path] = true end
+    local own = { "log", "--no-merges", "--format=", "--name-only", "-z", "--no-renames", "--relative" }
+    local named, email = git(project, { "config", "user.email" })
+    if named and vim.trim(email) ~= "" then
+      vim.list_extend(own, { "--fixed-strings", "--author=<" .. vim.trim(email) .. ">" })
+    end
+    own[#own + 1] = base .. "..HEAD"
+    local listed, names = git(project, own)
+    local compared, different = git(project, { "diff", "--name-only", "-z", "--no-renames", "--relative", base, "HEAD" })
+    if not (listed and compared) then error({ message = "cannot read this branch's commits" }, 0) end
+    local net = {} -- without files that a later commit changed back
+    for _, path in ipairs(split0(different)) do net[path] = true end
+    for _, path in ipairs(split0(names)) do
+      if net[path] then files[path] = true end
     end
   end
   return files, base

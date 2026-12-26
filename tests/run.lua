@@ -618,6 +618,32 @@ test("sync sends new, changed, renamed and deleted files, also committed ones", 
   eq(plan(project), {}, "a second sync has nothing to do")
 end)
 
+test("sync lists my commits since the closest main branch, not colleagues' commits", function()
+  local project = fresh()
+  git("config", "user.email", "test@example.invalid")
+  local function theirs(rel, text)
+    write(L .. "/" .. rel, text)
+    git("add", "-A")
+    git("-c", "user.email=colleague@example.invalid", "commit", "-q", "-m", "theirs", "--author", "C <colleague@example.invalid>")
+  end
+  git("update-ref", "refs/remotes/origin/production", "HEAD") -- the default branch is far behind
+  git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/production")
+  for i = 1, 3 do
+    write(L .. "/old" .. i .. ".php", "already on main")
+    commit()
+  end
+  git("update-ref", "refs/remotes/origin/main", "HEAD")
+  git("checkout", "-q", "-b", "feature")
+  git("branch", "-q", "-D", "main")
+  theirs("theirs.php", "from a colleague")
+  write(L .. "/mine.php", "my commit")
+  write(L .. "/a.php", "changed, then changed back")
+  commit()
+  write(L .. "/a.php", "<?php\necho 1;\n")
+  commit()
+  eq(plan(project), { ["mine.php"] = "new+" })
+end)
+
 test("sync: cancel does nothing, and x leaves a file out", function()
   fresh()
   write(L .. "/a.php", "changed\n")

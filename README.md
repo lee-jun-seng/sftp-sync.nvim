@@ -111,7 +111,8 @@ Everything else counts as somebody else's work, and you decide.
 `:SftpSync` lists these files:
 
 - files with uncommitted changes, also new ones
-- files changed by the commits on your branch (compared with `origin`'s main branch, or your local `main` or `master`)
+- files changed by your own commits on this branch, since it left the closest main branch (`origin`'s default branch,
+  `main` or `master`). Your commits are the ones with your `user.email`; colleagues' commits are left out
 - files you synced before that are different now, for example after you switched branches
 
 A deleted file is only offered for deletion when Git knew it.
