@@ -406,6 +406,32 @@ test("a wrong key gives a clear error", function()
   expect_note("the server refused the login")
 end)
 
+test("an unknown server is refused, with advice", function()
+  fresh()
+  local options = transport.options.ssh_options
+  transport.options.ssh_options = { "UserKnownHostsFile=" .. WORK .. "/no_known_hosts", "ControlPath=none", "IdentitiesOnly=yes" }
+  -- the first ControlPath wins, so use a new user name to avoid the shared connection
+  config({ username = "someone-" .. n })
+  state.set_trust(project_of.find(L), "yes")
+  save("a.php", "x")
+  settle()
+  transport.options.ssh_options = options
+  expect_note("connecting once in a terminal: ssh -p " .. PORT)
+end)
+
+test("the comparison's key hints fit on a narrow screen", function()
+  fresh()
+  write(R .. "/a.php", "server\n")
+  vim.o.columns = 50
+  open("a.php")
+  vim.cmd("SftpSync download")
+  settle()
+  local bar, width = vim.wo.winbar, vim.api.nvim_win_get_width(0)
+  vim.o.columns = 120
+  assert(#bar <= width, bar)
+  for _, hint in ipairs({ "a take", "o send", "q close" }) do assert(bar:find(hint, 1, true), bar) end
+end)
+
 test("a missing server folder is an error, and is not created", function()
   fresh()
   vim.fn.delete(R, "rf")

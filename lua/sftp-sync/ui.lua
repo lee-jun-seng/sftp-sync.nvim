@@ -79,7 +79,11 @@ function M.diff(opts)
   key("a", "take this", opts.take)
   key("o", "send mine", opts.replace)
   key("q", "close", function() close() end)
-  winbar(server_win, table.concat(hints, " | "))
+  local text = table.concat(hints, " | ")
+  if #text > vim.api.nvim_win_get_width(server_win) then -- a phone, for example
+    text = text:gsub(" SERVER  | ", ""):gsub("take this", "take"):gsub("send mine", "send"):gsub(" | ", "|")
+  end
+  winbar(server_win, text)
   return tab
 end
 
