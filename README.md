@@ -38,6 +38,7 @@ With [lazy.nvim](https://lazy.folke.io/):
 ```
 
 If you set `keys` in `opts`, use `event = "VeryLazy"` instead, so that the keys exist from the start.
+See [examples/lazy.lua](examples/lazy.lua) for a complete example.
 
 ## Options
 
