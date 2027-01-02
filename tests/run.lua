@@ -835,6 +835,35 @@ test("sftp.json: accepted and refused settings", function()
   }) do eq(type(try(bad)), "string", vim.inspect(bad)) end
 end)
 
+test("config_file: another name or folder, never pushed, and a bad path is refused", function()
+  for _, name in ipairs({ ".sftp.json", "sftp.json", "conf/dev/sftp.json" }) do
+    fresh()
+    write(L .. "/" .. name, read(L .. "/.vscode/sftp.json") .. "\n")
+    vim.fn.delete(L .. "/.vscode", "rf")
+    project_of.set_config("./" .. name)
+    local ok, err = pcall(function()
+      local project = project_of.find(L .. "/sub/b.php")
+      eq(project.root, L)
+      state.set_trust(project, "yes")
+      save("sub/b.php", "pushed with " .. name)
+      vim.cmd("edit " .. L .. "/" .. name)
+      vim.cmd("silent write!")
+      settle()
+      eq(read(R .. "/sub/b.php"), "pushed with " .. name .. "\n")
+      eq(vim.uv.fs_stat(R .. "/" .. name), nil, "the config file stays local")
+      diff(".")
+      expect_note("Same as remote")
+      for _, bad in ipairs({ "", ".", "../sftp.json", "/etc/sftp.json", "~/sftp.json", 5 }) do
+        eq(pcall(project_of.set_config, bad), false, tostring(bad))
+      end
+      eq(project_of.CONFIG, name)
+    end)
+    project_of.set_config(".vscode/sftp.json")
+    if not ok then error(err, 0) end
+    eq(project_of.find(L .. "/a.php"), nil, "the default does not find it")
+  end
+end)
+
 test("leaving Neovim waits for the push", function()
   fresh()
   local script = WORK .. "/leave.lua"

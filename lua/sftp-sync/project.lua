@@ -1,4 +1,4 @@
--- Finds and checks a project's .vscode/sftp.json.
+-- Finds and checks a project's config file, .vscode/sftp.json by default.
 local util = require("sftp-sync.util")
 local ignore = require("sftp-sync.ignore")
 local M = {}
@@ -9,6 +9,15 @@ M.CONFIG = ".vscode/sftp.json"
 local ALWAYS_IGNORED = { ".git", ".vscode", ".claude", ".DS_Store" }
 
 local cache = {}
+
+--- Look for another config file. path is relative to the project folder.
+function M.set_config(path)
+  local clean = type(path) == "string" and vim.fs.normalize(path, { expand_env = false }) or ""
+  if clean == "" or clean == "." or clean:find("^[/~]") or clean:find("%c") or ("/" .. clean .. "/"):find("/../", 1, true) then
+    error({ message = "config_file must be a path inside the project, such as \".sftp.json\"" }, 0)
+  end
+  M.CONFIG, cache = clean, {}
+end
 
 local function fail(msg)
   error({ message = M.CONFIG .. ": " .. msg }, 0)
@@ -86,7 +95,10 @@ function M.parse(text, root)
     remote = remote,
     upload_on_save = raw.uploadOnSave == true,
     has_password = raw.password ~= nil and raw.privateKeyPath == nil,
-    is_ignored = function(rel, is_dir) return always(rel, is_dir) or listed(rel, is_dir) end,
+    is_ignored = function(rel, is_dir)
+      -- the config file itself says where the server is, also the one of a project in a subfolder
+      return vim.endswith(base .. "/" .. rel, "/" .. M.CONFIG) or always(rel, is_dir) or listed(rel, is_dir)
+    end,
     config_hash = util.hash(text),
     config_dir = root,
     id = util.hash(table.concat({ root, base, username or "", host, tostring(port or ""), remote }, "\n")),
@@ -104,7 +116,7 @@ function M.find(path)
 
   local text = util.read(found)
   if not text then fail("cannot be read") end
-  local root = vim.fs.dirname(vim.fs.dirname(found))
+  local root = found:sub(1, -#M.CONFIG - 2)
   local hit = cache[root]
   if not hit or hit.text ~= text then
     hit = { text = text, project = M.parse(text, root) }

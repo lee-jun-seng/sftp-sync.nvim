@@ -10,6 +10,7 @@ local util = require("sftp-sync.util")
 local M = {}
 
 M.options = {
+  config_file = ".vscode/sftp.json", -- in the project folder
   upload_on_save = true, -- in approved projects that have "uploadOnSave": true in sftp.json
   notify_success = true, -- a short line below after each push
   keys = {}, -- push, pull, diff, toggle; no keys by default
@@ -417,6 +418,8 @@ local KEYS = {
 
 function M.setup(opts)
   M.options = vim.tbl_deep_extend("force", M.options, opts or {})
+  local ok, err = pcall(project_of.set_config, M.options.config_file)
+  if not ok then util.notify(util.message_of(err), ERROR) end
   transport.options = {
     ssh_options = M.options.ssh_options, connect_timeout = M.options.connect_timeout, timeout = M.options.timeout,
   }

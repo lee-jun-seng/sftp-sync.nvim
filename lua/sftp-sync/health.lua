@@ -9,7 +9,7 @@ function M.check()
   if not ok then
     health.error(type(project) == "table" and project.message or tostring(project))
   elseif not project then
-    health.info("No .vscode/sftp.json for the current folder")
+    health.info("No " .. require("sftp-sync.project").CONFIG .. " for the current folder")
   else
     health.ok("Project: " .. project.root)
     local trust = require("sftp-sync.state").trust(project)

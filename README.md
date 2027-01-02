@@ -48,6 +48,7 @@ These are the defaults:
 
 ```lua
 opts = {
+  config_file = ".vscode/sftp.json", -- in the project folder, for example ".sftp.json"
   upload_on_save = true, -- in approved projects that have "uploadOnSave": true in sftp.json
   notify_success = true, -- a short line below after each push
   keys = {}, -- push, pull, diff, toggle; no keys by default
@@ -75,6 +76,8 @@ opts = {
 - `ignore` uses the rules of `.gitignore`. **The plugin does not read `.gitignore` itself**, so list private files such as
   `.env` here.
 - `context`, and `profiles` with a `defaultProfile`, also work. Other settings of the VS Code extension are not used.
+- To use another file, set `config_file`. Only that file is then read, in every project. The folder that holds it is the
+  project folder.
 - Keep this file out of version control. It says where your server is.
 
 The first push, pull or compare in each project asks for your approval, because this file decides where your files go.
@@ -131,6 +134,7 @@ Reading a file again (`:e`, or "Load File" after another program changed it) doe
 ## What is never synced
 
 - anything on the `ignore` list
+- the config file itself
 - `.git`, `.vscode`, `.claude` and `.DS_Store`
 - local links, and files reached through a link that leaves the project
 
