@@ -64,8 +64,11 @@ local function failure_of(text)
   return text ~= "" and text or nil
 end
 
---- Run steps, each a list of sftp commands. Returns the error text of each step, or nil for no error.
---- Raises when the connection or the project's remote folder does not work.
+-- "ls" must print accented names as they are, while error texts stay in English.
+local LOCALE = { LC_ALL = "", LANG = "C", LC_MESSAGES = "C", LC_CTYPE = vim.fn.has("mac") == 1 and "UTF-8" or "C.UTF-8" }
+
+--- Run steps, each a list of sftp commands. Returns the error text of each step, or nil for no error, and the
+--- output lines of each step. Raises when the connection or the project's remote folder does not work.
 local function batch(project, steps, timeout)
   local lines = { "cd " .. remote_path(project) } -- without "-": stop here if the folder is missing
   for i, step in ipairs(steps) do
@@ -77,21 +80,32 @@ local function batch(project, steps, timeout)
   local result = async.system(M.command(project), {
     stdin = table.concat(lines, "\n") .. "\n",
     text = true,
-    env = { LC_ALL = "C", SHELL = "/bin/sh" }, -- sftp starts $SHELL for each marker
+    env = vim.tbl_extend("force", LOCALE, { SHELL = "/bin/sh" }), -- sftp starts $SHELL for each marker
     timeout = (timeout or M.options.timeout) * 1000,
   })
   local stderr = "\n" .. (result.stderr or "")
-  local errors = {}
+  local errors, output = {}, {}
   for i = 1, #steps do
     local _, from = stderr:find(("\n@@%d\n"):format(i), 1, true)
     local to = from and stderr:find(("\n@@%d\n"):format(i + 1), from, true)
     if not to then error({ message = explain(project, result) }, 0) end
     errors[i] = failure_of(stderr:sub(from + 1, to))
+    output[i] = {}
   end
   if result.code ~= 0 then error({ message = explain(project, result) }, 0) end
-  return errors
+
+  -- sftp repeats each command in its output, so the same markers also separate the output
+  local step = 0
+  for line in vim.gsplit(result.stdout or "", "\n", { plain = true }) do
+    local marker = line:match("^sftp> !echo @@(%d+) >&2$")
+    if marker then
+      step = tonumber(marker)
+    elseif output[step] and not vim.startswith(line, "sftp> ") then
+      table.insert(output[step], line)
+    end
+  end
+  return errors, output
 end
-M._batch = batch
 
 local function temp_dir()
   local dir = vim.fn.tempname()
@@ -103,82 +117,133 @@ local function is_missing(err)
   return err:find("not found", 1, true) or err:find("No such file", 1, true)
 end
 
---- Read the server's copies. Returns rel -> { data = ... }, { absent = true } or { error = ... }.
-function M.fetch(project, rels)
-  local out = {}
+--- Copy remote files into dir, a private local folder.
+--- Returns rel -> { path = ... }, { absent = true } or { error = ... }.
+function M.download(project, rels, dir)
+  local out, steps = {}, {}
   if #rels == 0 then return out end
-  local dir, steps = temp_dir(), {}
+  local part = vim.fs.joinpath(dir, tostring(vim.uv.hrtime()))
+  vim.fn.mkdir(part, "p", 448)
   for i, rel in ipairs(rels) do
-    steps[i] = { ("get %s %s"):format(remote_path(project, rel), quote(dir .. "/" .. i)) }
+    steps[i] = { ("get %s %s"):format(remote_path(project, rel), quote(part .. "/" .. i)) }
   end
-  local ok, errors = pcall(batch, project, steps)
-  if ok then
-    for i, rel in ipairs(rels) do
-      if errors[i] then
-        out[rel] = is_missing(errors[i]) and { absent = true } or { error = errors[i] }
-      else
-        local data = util.read(dir .. "/" .. i)
-        out[rel] = data and { data = data } or { error = "the server sent nothing" }
-      end
+  local errors = batch(project, steps)
+  for i, rel in ipairs(rels) do
+    local path = part .. "/" .. i
+    if errors[i] then
+      out[rel] = is_missing(errors[i]) and { absent = true } or { error = errors[i] }
+    else
+      out[rel] = vim.uv.fs_stat(path) and { path = path } or { error = "the server sent nothing" }
     end
   end
-  vim.fn.delete(dir, "rf")
-  if not ok then error(errors, 0) end
   return out
 end
 
---- items: { rel, data, mode, is_new }. Returns rel -> error text.
+--- Read one remote file. Returns { data = ... }, { absent = true } or { error = ... }.
+function M.fetch(project, rel)
+  local dir = temp_dir()
+  local ok, result = pcall(M.download, project, { rel }, dir)
+  local copy = ok and result[rel]
+  if copy and copy.path then
+    local data = util.read(copy.path)
+    copy = data and { data = data } or { error = "the remote copy cannot be read" }
+  end
+  vim.fn.delete(dir, "rf")
+  if not ok then error(result, 0) end
+  return copy
+end
+
+-- One line of "ls -lan": permissions, links, user, group, size, date (3 parts), name.
+local function parse_entry(line)
+  return line:match("^(%S)%S*%s+%S+%s+%S+%s+%S+%s+%d+%s+%S+%s+%d+%s+[%d:]+ (.+)$")
+end
+
+--- List the files in a remote folder and its subfolders, without the ignored ones.
+--- Returns { absent = true }, { file = true } when rel is a file, or { files = { rel... }, problems = { text... } }.
+function M.list(project, top)
+  local files, problems, level = {}, {}, { top }
+  while #level > 0 do
+    local next_level = {}
+    for first = 1, #level, 50 do
+      local dirs = vim.list_slice(level, first, first + 49)
+      local errors, output = batch(project, vim.tbl_map(function(rel)
+        return { "ls -lan " .. remote_path(project, rel) }
+      end, dirs), 900)
+      for i, rel in ipairs(dirs) do
+        if errors[i] then
+          if rel == top then
+            if is_missing(errors[i]) then return { absent = true } end
+            error({ message = errors[i] }, 0)
+          end
+          problems[#problems + 1] = rel .. ": " .. errors[i]
+        end
+        local prefix = (rel == "" and project.remote or project.remote .. "/" .. rel) .. "/"
+        local is_folder = false
+        for _, line in ipairs(output[i]) do
+          local kind, path = parse_entry(line)
+          local name = path and vim.startswith(path, prefix) and path:sub(#prefix + 1)
+          if name == "." then is_folder = true end
+          if name and name ~= "" and name ~= "." and name ~= ".." and not name:find("[/%c]") then
+            local child = rel == "" and name or rel .. "/" .. name
+            if not project.is_ignored(child, kind == "d") then
+              if kind == "d" then
+                next_level[#next_level + 1] = child
+              elseif kind == "-" or kind == "l" then
+                files[#files + 1] = child
+              end
+            end
+          end
+        end
+        if rel == top and not is_folder and not errors[i] then return { file = true } end
+      end
+    end
+    level = next_level
+  end
+  return { files = files, problems = problems }
+end
+
+--- items: { rel, data, mode }. Overwrites without a check. Returns rel -> error text.
 function M.put(project, items)
   local out = {}
   if #items == 0 then return out end
-  local dir, steps = temp_dir(), {}
+  local dir, sources = temp_dir(), {}
   for i, item in ipairs(items) do
-    local source, step = dir .. "/" .. i, {}
-    util.write_private(source, item.data)
-    vim.uv.fs_chmod(source, item.mode) -- a new file on the server gets the same permissions
-    if item.is_new then
+    sources[i] = dir .. "/" .. i
+    util.write_private(sources[i], item.data)
+    vim.uv.fs_chmod(sources[i], item.mode) -- a new remote file gets the same permissions
+  end
+  local function put(i) return { ("put %s %s"):format(quote(sources[i]), remote_path(project, items[i].rel)) } end
+
+  local ok, err = pcall(function()
+    local steps, retry = {}, {}
+    for i in ipairs(items) do steps[i] = put(i) end
+    local errors = batch(project, steps)
+    for i, item in ipairs(items) do
+      out[item.rel] = errors[i]
+      if errors[i] and is_missing(errors[i]) and item.rel:find("/", 1, true) then retry[#retry + 1] = i end
+    end
+    if #retry == 0 then return end
+
+    -- the folder does not exist there yet
+    local folders, made = {}, {}
+    steps = { folders } -- a step of its own, to ignore "already exists" errors
+    for _, i in ipairs(retry) do
       local parent = ""
-      for part in (vim.fs.dirname(item.rel) .. "/"):gmatch("([^/]+)/") do
-        if part ~= "." then
-          parent = parent == "" and part or parent .. "/" .. part
-          step[#step + 1] = "mkdir " .. remote_path(project, parent)
+      for part in (vim.fs.dirname(items[i].rel) .. "/"):gmatch("([^/]+)/") do
+        parent = parent == "" and part or parent .. "/" .. part
+        if not made[parent] then
+          made[parent] = true
+          folders[#folders + 1] = "mkdir " .. remote_path(project, parent)
         end
       end
+      steps[#steps + 1] = put(i)
     end
-    -- the last marker keeps mkdir's "already exists" errors out of the result
-    steps[#steps + 1] = step
-    steps[#steps + 1] = { ("put %s %s"):format(quote(source), remote_path(project, item.rel)) }
-  end
-  local ok, errors = pcall(batch, project, steps)
+    errors = batch(project, steps)
+    for n, i in ipairs(retry) do out[items[i].rel] = errors[n + 1] end
+  end)
   vim.fn.delete(dir, "rf")
-  if not ok then error(errors, 0) end
-  for i, item in ipairs(items) do out[item.rel] = errors[i * 2] end
+  if not ok then error(err, 0) end
   return out
-end
-
---- Returns rel -> error text.
-function M.remove(project, rels)
-  local out, steps = {}, {}
-  if #rels == 0 then return out end
-  for i, rel in ipairs(rels) do steps[i] = { "rm " .. remote_path(project, rel) } end
-  local errors = batch(project, steps)
-  for i, rel in ipairs(rels) do out[rel] = errors[i] end
-  return out
-end
-
---- Copy a whole folder from the server. Returns the local copy and an error text for files that failed.
-function M.fetch_tree(project, rel)
-  local dir = temp_dir()
-  local ok, errors = pcall(batch, project, {
-    { ("get -r %s %s"):format(remote_path(project, rel), quote(dir .. "/tree")) },
-  }, 900)
-  if not ok or vim.fn.isdirectory(dir .. "/tree") == 0 then
-    vim.fn.delete(dir, "rf")
-    if not ok then error(errors, 0) end
-    local missing = errors[1] and is_missing(errors[1])
-    error({ message = missing and "this folder does not exist on the server" or errors[1] or "not a folder" }, 0)
-  end
-  return dir, errors[1]
 end
 
 return M

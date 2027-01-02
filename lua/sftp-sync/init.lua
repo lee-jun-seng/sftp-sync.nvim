@@ -1,5 +1,6 @@
 local async = require("sftp-sync.async")
-local git = require("sftp-sync.git")
+local compare = require("sftp-sync.compare")
+local log = require("sftp-sync.log")
 local project_of = require("sftp-sync.project")
 local state = require("sftp-sync.state")
 local sync = require("sftp-sync.sync")
@@ -9,46 +10,46 @@ local util = require("sftp-sync.util")
 local M = {}
 
 M.options = {
-  upload_on_save = true, -- in projects you approved; "uploadOnSave": false in sftp.json also turns it off
-  notify_success = true, -- a short line below after each upload
-  keys = {}, -- sync, upload, download, download_folder, toggle; no keys by default
+  upload_on_save = true, -- in approved projects that have "uploadOnSave": true in sftp.json
+  notify_success = true, -- a short line below after each push
+  keys = {}, -- push, pull, diff, toggle; no keys by default
   ssh_options = {}, -- extra options for ssh, such as "StrictHostKeyChecking=accept-new"
   connect_timeout = 10, -- seconds
   timeout = 120, -- seconds, for one group of files
 }
 
 local WARN, ERROR = vim.log.levels.WARN, vim.log.levels.ERROR
+local MANY = 200 -- ask before downloading more remote files than this to compare them
 local leaving = false
 local refused = {} -- projects refused in this session
 local shown_errors = {}
-local conflicts = {} -- project id .. path -> hash of the server's copy that was already reported
-
-local function message_of(err)
-  return type(err) == "table" and err.message or tostring(err)
-end
+local comparing = 0
 
 local function echo(text)
-  if M.options.notify_success and not leaving then vim.api.nvim_echo({ { text } }, false, {}) end
+  if not leaving then vim.api.nvim_echo({ { text } }, false, {}) end
 end
 
---- Run a job in the background, in the project's queue. Errors are always shown.
-local function start(project, what, fn)
-  async.run(function() return sync.with_lock(project, fn) end, function(ok, err)
-    if not ok then
-      util.notify(what .. " failed: " .. message_of(err), ERROR)
-    end
+local function count(n, one)
+  return ("%d %s%s"):format(n, one, n == 1 and "" or "s")
+end
+
+--- Run fn in the background. Errors are always shown.
+local function background(what, fn)
+  async.run(fn, function(ok, err)
+    if not ok then util.notify(what .. " failed: " .. util.message_of(err), ERROR) end
   end)
 end
 
---- Find the project of a file. Shows a broken sftp.json once for each save-triggered lookup.
+--- The project of a path, and the path relative to it. Shows a broken sftp.json; only once when quiet.
 local function find(path, quiet)
   local ok, project, rel = pcall(project_of.find, path)
   if ok then return project, rel end
-  local text = message_of(project)
+  local text = util.message_of(project)
   if not quiet or not shown_errors[text] then
     shown_errors[text] = true
     util.notify(text, ERROR)
   end
+  return nil, nil, true
 end
 
 local function is_trusted(project, ask)
@@ -57,7 +58,8 @@ local function is_trusted(project, ask)
   if not ask and (answer == "no" or refused[project.id]) then return false end
   if leaving then return false end
   local choice = vim.fn.confirm(
-    ("sftp-sync: may files from\n  %s\nbe sent to\n  %s\nChanges there can affect other people."):format(project.root, project.label),
+    ("sftp-sync: may files be exchanged between\n  local:  %s\n  remote: %s\nA push overwrites remote files without a check."):format(
+      project.root, project.label),
     "&Yes, always\n&Not now\nN&ever", 2, "Question")
   if choice == 1 then
     state.set_trust(project, "yes")
@@ -70,343 +72,347 @@ local function is_trusted(project, ask)
   return false
 end
 
-local function reload(path)
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+--- The buffers that show a file.
+local function buffers_of(path)
+  return vim.tbl_filter(function(buf)
     local name = vim.api.nvim_buf_get_name(buf)
-    if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" and name ~= "" and util.realpath(name) == path then
-      vim.api.nvim_buf_call(buf, function() vim.cmd("silent edit!") end)
-    end
+    return vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" and name ~= "" and util.realpath(name) == path
+  end, vim.api.nvim_list_bufs())
+end
+
+local function has_unsaved(project, rel)
+  return vim.iter(buffers_of(vim.fs.joinpath(project.root, rel))):any(function(buf) return vim.bo[buf].modified end)
+end
+
+local function reload(project, rel)
+  for _, buf in ipairs(buffers_of(vim.fs.joinpath(project.root, rel))) do
+    vim.api.nvim_buf_call(buf, function() vim.cmd("silent edit!") end) -- "u" brings the old text back
   end
 end
 
-local function unsaved(path)
-  local target = util.realpath(path)
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.bo[buf].modified and vim.bo[buf].buftype == "" then
-      local name = vim.api.nvim_buf_get_name(buf)
-      if name ~= "" and util.realpath(name) == target then return true end
-    end
-  end
-  return false
-end
+-- push -----------------------------------------------------------------------------------------------------
 
-local function take(project, rel, data, close)
-  local path = vim.fs.joinpath(project.root, rel)
-  if unsaved(path) then
-    util.notify("Save or undo your changes in " .. rel .. " first", WARN)
-    return
-  end
-  if not ui.confirm("Replace your copy of " .. rel .. " with the server's?", "Replace") then return end
-  start(project, "Download", function()
-    local backup = sync.take(project, rel, data)
-    if close then close() end
-    reload(path)
-    conflicts[project.id .. rel] = nil
-    util.notify("Took the server's copy of " .. rel .. (backup and "\nYour old copy: " .. backup or ""))
-  end)
-end
+local waiting = {} -- files that wait for their push; more writes of the same file join the first
 
-local function replace(project, rel, remote, close)
-  if unsaved(vim.fs.joinpath(project.root, rel)) then
-    util.notify("Save " .. rel .. " first", WARN)
-    return
-  end
-  local question = remote.absent and rel .. " was deleted on the server. Send yours again?"
-    or "Replace the server's copy of " .. rel .. " with yours?"
-  if not ui.confirm(question, "Send") then return end
-  start(project, "Upload", function()
-    local expected = remote.absent and { absent = true } or { hash = util.hash(remote.data) }
-    local result = sync.send(project, { { rel = rel, expected = expected } })[rel]
-    if result.status == "uploaded" or result.status == "same" then
-      if close then close() end
-      conflicts[project.id .. rel] = nil
-      util.notify("Uploaded " .. rel .. (result.backup and "\nThe server's old copy: " .. result.backup or ""))
-    elseif result.status == "error" or result.status == "skipped" then
-      util.notify("Not uploaded: " .. rel .. ": " .. result.error, ERROR)
-    else
-      util.notify("Not uploaded: " .. rel .. " changed on the server again. Try once more", WARN)
-    end
-  end)
-end
-
-local function show_diff(project, rel, remote)
-  return ui.diff({
-    rel = rel, data = remote.data, path = vim.fs.joinpath(project.root, rel),
-    take = function(close) take(project, rel, remote.data, close) end,
-    replace = function(close) replace(project, rel, remote, close) end,
-  })
-end
-
-local function report_upload(project, rel, result, asked)
+local function push(project, rel, source)
   local id = project.id .. rel
-  if result.status == "uploaded" then
-    conflicts[id] = nil
-    echo("Uploaded " .. rel)
-  elseif result.status == "same" then
-    conflicts[id] = nil
-    echo("Already on the server: " .. rel)
-  elseif result.status == "error" or result.status == "skipped" then
-    util.notify("Not uploaded: " .. rel .. ": " .. result.error, ERROR)
-  else
-    local gone = result.status == "gone"
-    local seen = gone and "gone" or util.hash(result.remote.data)
-    local first = conflicts[id] ~= seen
-    conflicts[id] = seen
-    util.notify(("Not uploaded: somebody %s %s on the server"):format(gone and "deleted" or "changed", rel)
-      .. (asked and "" or "\nUse :SftpSync upload to decide"), WARN)
-    if leaving then return end
-    if asked and gone then
-      replace(project, rel, result.remote)
-    elseif not gone and (asked or first) then
-      -- never take over the screen while the user is typing or looking at another file
-      local here = util.realpath(vim.api.nvim_buf_get_name(0)) == vim.fs.joinpath(project.root, rel)
-      if asked or (here and vim.api.nvim_get_mode().mode == "n") then show_diff(project, rel, result.remote) end
-    end
-  end
-end
-
-local waiting = {} -- files that wait for their upload; more saves of the same file join the first
-
-local function upload(project, rel, asked)
-  local id = project.id .. rel
-  if waiting[id] and not asked then return end
+  if waiting[id] then return end
   waiting[id] = true
-  start(project, "Upload of " .. rel, function()
-    waiting[id] = nil -- from here on, a new save needs a new upload
-    if not asked and git.is_ignored(project, rel) then return end
-    report_upload(project, rel, sync.send(project, { { rel = rel } })[rel], asked)
+  background("Push of " .. rel, function()
+    sync.with_lock(project, function()
+      waiting[id] = nil -- from here on, a new write needs a new push
+      local err = sync.push(project, { rel }, source)[rel]
+      if err then
+        util.notify("Not pushed: " .. rel .. ": " .. err, ERROR)
+      elseif M.options.notify_success then
+        echo("Pushed " .. rel)
+      end
+    end)
   end)
 end
 
-function M.on_save(path)
+function M.on_write(path)
   if not M.options.upload_on_save then return end
   local project, rel = find(path, true)
   if not project or not rel or not project.upload_on_save or project.is_ignored(rel) then return end
-  if is_trusted(project) then upload(project, rel, false) end
+  if is_trusted(project) then push(project, rel, "write") end
 end
 
-local function current_file(command)
+local function current_file(what)
   local path = vim.api.nvim_buf_get_name(0)
-  if vim.bo.buftype ~= "" or path == "" then
-    util.notify(command .. " needs an open file", WARN)
-    return
-  end
-  local project, rel = find(path)
-  if not project then
-    if not next(shown_errors) then util.notify("No " .. project_of.CONFIG .. " found for this file", WARN) end
-    return
-  end
+  if vim.bo.buftype ~= "" or path == "" then return util.notify(what .. " needs an open file", WARN) end
+  local project, rel, broken = find(path)
+  if broken then return end
+  if not project then return util.notify("No " .. project_of.CONFIG .. " found for this file", WARN) end
   if not rel or project.is_ignored(rel) then
-    util.notify("This file is on the ignore list, or outside the project", WARN)
-    return
+    return util.notify("This file is on the ignore list, or outside the project", WARN)
   end
-  if is_trusted(project, true) then return project, rel, path end
+  if is_trusted(project, true) then return project, rel end
 end
 
---- Upload the current file, and ask what to do when somebody changed it.
-function M.upload()
-  local project, rel = current_file("Upload")
+--- Push the current file, local -> remote.
+function M.push()
+  local project, rel = current_file("Push")
   if not project then return end
-  if vim.bo.modified then
-    util.notify("Save the file first", WARN)
-    return
-  end
-  upload(project, rel, true)
+  if vim.bo.modified then return util.notify("Save the file first", WARN) end
+  push(project, rel, "key")
 end
 
---- Compare the current file with the server's copy.
-function M.download()
-  local project, rel = current_file("Download")
+-- pull -----------------------------------------------------------------------------------------------------
+
+--- Pull the current file, remote -> local.
+function M.pull()
+  local project, rel = current_file("Pull")
   if not project then return end
-  start(project, "Download", function()
-    local remote = transport.fetch(project, { rel })[rel]
+  background("Pull of " .. rel, function()
+    local remote = sync.with_lock(project, function() return transport.fetch(project, rel) end)
     if remote.error then error({ message = remote.error }, 0) end
-    if remote.absent then
-      util.notify(rel .. " is not on the server", WARN)
-      return
-    end
-    local mine = sync.local_file(project, rel)
-    if mine.data == remote.data then
-      state.set(project, rel, util.hash(remote.data))
-      util.notify(rel .. " is the same on the server")
-      return
-    end
-    if remote.data:find("\0", 1, true) then
-      take(project, rel, remote.data) -- cannot be shown side by side, so only ask
-    else
-      show_diff(project, rel, remote)
-    end
+    if remote.absent then return util.notify(rel .. " is not on the remote", WARN) end
+    ui.wait_for_normal_mode()
+    if leaving then return end
+    local mine, unsaved = sync.local_file(project, rel), has_unsaved(project, rel)
+    if mine.data == remote.data and not unsaved then return util.notify("Same as remote: " .. rel) end
+    local question = ("PULL remote -> local: %s %s?"):format(mine.absent and "create" or "replace", rel)
+    if unsaved then question = question .. "\nIt has unsaved edits, which will be replaced too." end
+    if not ui.confirm(question, "Pull") then return end
+    local err = sync.pull(project, rel, remote.data, "key")
+    if err then return util.notify("Not pulled: " .. rel .. ": " .. err, ERROR) end
+    reload(project, rel)
+    util.notify("Pulled " .. rel)
   end)
 end
+
+-- compare --------------------------------------------------------------------------------------------------
 
 local function current_project()
   local path = vim.api.nvim_buf_get_name(0)
-  local project = vim.bo.buftype == "" and path ~= "" and find(path) or find(vim.fn.getcwd())
-  if not project then
-    util.notify("No " .. project_of.CONFIG .. " found here", WARN)
-    return
+  local project, broken, _
+  if vim.b.sftp_sync_root then
+    project, _, broken = find(vim.b.sftp_sync_root)
+  elseif vim.bo.buftype == "" and path ~= "" then
+    project, _, broken = find(path)
   end
-  if is_trusted(project, true) then return project end
+  if not project and not broken then project, _, broken = find(vim.fn.getcwd()) end
+  if not project and not broken then util.notify("No " .. project_of.CONFIG .. " found here", WARN) end
+  return project
 end
 
-local function count(n, one)
-  return ("%d %s%s"):format(n, one, n == 1 and "" or "s")
+--- "%", an absolute path, or a path from the project folder -> a path relative to the project, or nil and the reason.
+local function resolve(project, input)
+  local path
+  if input == "%" then
+    path = vim.api.nvim_buf_get_name(0)
+    if vim.bo.buftype ~= "" or path == "" then return nil, "% needs an open file" end
+  elseif input:find("^[/~]") then
+    path = vim.fs.normalize(input, { expand_env = false })
+  else
+    path = vim.fs.normalize(vim.fs.joinpath(project.root, input), { expand_env = false })
+  end
+  path = util.realpath((path:gsub("/%.$", ""):gsub("(.)/+$", "%1")))
+  if not util.inside(path, project.root) then return nil, "The path must be inside the project" end
+  local rel = path == project.root and "" or path:sub(#project.root + 2)
+  if rel:find("%c") then return nil, "This name holds a control character" end
+  if rel ~= "" and (project.is_ignored(rel) or project.is_ignored(rel, true)) then return nil, "This path is on the ignore list" end
+  return rel
 end
 
-local function unsaved_in(project)
-  local names = {}
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.bo[buf].modified and vim.bo[buf].buftype == "" then
-      local ok, owner, rel = pcall(project_of.find, vim.api.nvim_buf_get_name(buf))
-      if ok and owner and owner.id == project.id and rel then names[#names + 1] = rel end
-    end
-  end
-  return names
+local function read_local(project, item)
+  return sync.local_file(project, item.rel).data
 end
 
---- List everything that differs from the server because of this branch, ask, then send it.
-function M.sync()
-  local project = current_project()
-  if not project then return end
-  local open = unsaved_in(project)
-  if #open > 0 then
-    util.notify("Save these files first:\n" .. table.concat(open, "\n"), WARN)
-    return
-  end
-  vim.api.nvim_echo({ { "Comparing with the server..." } }, false, {})
-  start(project, "Sync", function()
-    local items, left_behind = sync.plan(project)
-    if #left_behind > 0 then
-      util.notify("Left on the server, because Git never knew them:\n" .. table.concat(left_behind, "\n"), WARN)
-    end
-    if #items == 0 then
-      util.notify("The server already has all your changes")
-      return
-    end
-    ui.choose({
-      items = items, verb = "send", title = ("Send to %s"):format(project.host),
-      on_diff = function(item)
-        if item.remote and item.remote.data then
-          show_diff(project, item.rel, item.remote)
-        else
-          util.notify(item.rel .. ": there is no copy on the server to compare with")
-        end
+local function open_compare(project, top)
+  local result, list, busy
+
+  local function run_compare()
+    comparing = comparing + 1
+    local ok, found = pcall(compare.run, project, top, {
+      may_download = function(n)
+        if n <= MANY then return true end
+        ui.wait_for_normal_mode()
+        return ui.confirm(("Download %d remote files to compare them?"):format(n), "Download")
       end,
-      on_done = function(chosen)
-        local jobs = {}
-        for _, item in ipairs(chosen) do
-          jobs[#jobs + 1] = { rel = item.rel, delete = item.action == "delete" }
-        end
-        start(project, "Sync", function()
-          local results = sync.send(project, jobs, function(done, total)
-            vim.api.nvim_echo({ { ("Sent %d of %d"):format(done, total) } }, false, {})
-          end)
-          local uploaded, deleted, trouble = 0, 0, {}
-          for _, job in ipairs(jobs) do
-            local result = results[job.rel]
-            if result.status == "uploaded" then uploaded = uploaded + 1
-            elseif result.status == "deleted" then deleted = deleted + 1
-            elseif result.status ~= "same" then
-              trouble[#trouble + 1] = job.rel .. ": " .. (result.error or "somebody changed it on the server")
-            end
-          end
-          local text = ("Uploaded %s, deleted %d"):format(count(uploaded, "file"), deleted)
-          if #trouble > 0 then text = text .. "\nNot sent:\n" .. table.concat(trouble, "\n") end
-          util.notify(text, #trouble > 0 and WARN or nil)
-        end)
+      on_progress = function(done, total)
+        if total > 50 then echo(("Compared %d of %d"):format(done, total)) end
       end,
     })
-  end)
-end
-
---- Compare a folder with the server, and choose which files to take.
-function M.download_folder(folder)
-  local project = current_project()
-  if not project then return end
-
-  local function go(input)
-    if not input then return end
-    local path = vim.fs.normalize(vim.fs.joinpath(project.root, input)):gsub("(.)/+$", "%1")
-    local real = util.realpath(path)
-    if not util.inside(real, project.root) then
-      util.notify("The folder must be inside the project", WARN)
-      return
+    comparing = comparing - 1
+    if not ok then error(found, 0) end
+    if found and #found.problems > 0 then
+      local shown = vim.list_slice(found.problems, 1, 10)
+      if #found.problems > 10 then shown[#shown + 1] = ("... and %d more"):format(#found.problems - 10) end
+      util.notify("Not compared:\n" .. table.concat(shown, "\n"), WARN)
     end
-    local rel = real == project.root and "" or real:sub(#project.root + 2)
-    if rel:find("%c") or (rel ~= "" and project.is_ignored(rel)) then
-      util.notify("This folder is on the ignore list", WARN)
-      return
+    return found
+  end
+  local function forget(found)
+    if found then vim.fn.delete(found.dir, "rf") end
+  end
+  local function nothing_left(found)
+    if #found.problems == 0 then util.notify("Same as remote") end
+  end
+
+  --- Ask, run the action on the files that can go this way, then drop the finished ones from the list.
+  local function act(what, arrow, wrong, chosen, fn)
+    if busy then return util.notify("Still working", WARN) end
+    local usable = vim.tbl_filter(function(item) return item.status ~= wrong end, chosen)
+    local skipped = #chosen - #usable
+    if #usable == 0 then
+      return util.notify(("Nothing to %s: %s %s %s"):format(what, count(skipped, "file"), skipped == 1 and "is" or "are", wrong))
     end
-    vim.api.nvim_echo({ { "Reading the folder from the server..." } }, false, {})
-    start(project, "Download", function()
-      local items, problem = sync.plan_download(project, rel)
-      if problem then util.notify("Some files could not be read:\n" .. problem, WARN) end
-      if #items == 0 then
-        util.notify("This folder is the same on the server")
-        return
+    local replaced, unsaved = 0, 0
+    for _, item in ipairs(usable) do
+      if item.status == "changed" then replaced = replaced + 1 end
+      if has_unsaved(project, item.rel) then unsaved = unsaved + 1 end
+    end
+    local new = #usable - replaced
+    local parts = {}
+    if replaced > 0 then
+      parts[#parts + 1] = ("%d %s the %s copy"):format(replaced, replaced == 1 and "replaces" or "replace", what == "pull" and "local" or "remote")
+    end
+    if new > 0 then parts[#parts + 1] = ("%d %s new"):format(new, new == 1 and "is" or "are") end
+    local question = ("%s %s: %s? %s."):format(what:upper(), arrow, count(#usable, "file"), table.concat(parts, ", "))
+    if skipped > 0 then question = question .. (" %d skipped, %s."):format(skipped, wrong) end
+    if unsaved > 0 then
+      question = question .. ("\n%s unsaved edits, which will %s."):format(unsaved == 1 and "1 has" or unsaved .. " have",
+        what == "pull" and "be replaced too" or "not be sent")
+    end
+    if not ui.confirm(question, what == "pull" and "Pull" or "Push") then return end
+
+    busy = true
+    background(what == "pull" and "Pull" or "Push", function()
+      local ok, errors = pcall(fn, usable)
+      busy = false
+      if not ok then error(errors, 0) end
+      local done, trouble = {}, {}
+      for _, item in ipairs(usable) do
+        item.failed = errors[item.rel]
+        if item.failed then trouble[#trouble + 1] = item.name .. ": " .. item.failed else done[item] = true end
       end
-      ui.choose({
-        items = items, verb = "take", title = "Take from the server",
-        on_diff = function(item)
-          if item.data then show_diff(project, item.rel, { data = item.data }) end
-        end,
-        on_done = function(chosen)
-          start(project, "Download", function()
-            local done, trouble = 0, {}
-            for _, item in ipairs(chosen) do
-              local target = vim.fs.joinpath(project.root, item.rel)
-              if unsaved(target) then
-                trouble[#trouble + 1] = item.rel .. ": it has unsaved changes"
-              else
-                local ok, err = pcall(sync.take, project, item.rel, item.data)
-                if ok then
-                  done = done + 1
-                  reload(target)
-                else
-                  trouble[#trouble + 1] = item.rel .. ": " .. message_of(err)
-                end
-              end
-            end
-            local text = "Took " .. count(done, "file") .. " from the server"
-            if #trouble > 0 then text = text .. "\nNot taken:\n" .. table.concat(trouble, "\n") end
-            util.notify(text, #trouble > 0 and WARN or nil)
-          end)
-        end,
-      })
+      result.items = vim.tbl_filter(function(item) return not done[item] end, result.items)
+      local text = ("%s %s"):format(what == "pull" and "Pulled" or "Pushed", count(#usable - #trouble, "file"))
+      if #trouble > 0 then text = text .. "\nFailed:\n" .. table.concat(vim.list_slice(trouble, 1, 10), "\n") end
+      util.notify(text, #trouble > 0 and ERROR or nil)
+      if not list.is_open() then return end
+      if #result.items == 0 then list.close() else list.update(result.items) end
     end)
   end
 
-  if folder then return go(folder) end
-  local here = vim.fs.dirname(util.realpath(vim.api.nvim_buf_get_name(0)))
-  local default = vim.bo.buftype == "" and here and util.inside(here, project.root) and here:sub(#project.root + 2) or ""
-  vim.ui.input({ prompt = "Folder to compare: ", default = default }, go)
+  local function open()
+    list = ui.list({
+      title = top == "" and vim.fs.basename(project.root) .. " (whole project)" or top,
+      root = project.config_dir, items = result.items,
+      on_view = function(item)
+        ui.view(item.rel, item.remote and util.read(item.remote), item.status ~= "only remote" and read_local(project, item) or nil)
+      end,
+      on_pull = function(chosen)
+        act("pull", "remote -> local", "only local", chosen, function(items)
+          local errors = {}
+          for _, item in ipairs(items) do
+            local data = util.read(item.remote)
+            errors[item.rel] = not data and "the downloaded copy is gone; refresh first" or sync.pull(project, item.rel, data, "compare")
+            if not errors[item.rel] then reload(project, item.rel) end
+          end
+          return errors
+        end)
+      end,
+      on_push = function(chosen)
+        act("push", "local -> remote", "only remote", chosen, function(items)
+          return sync.with_lock(project, function()
+            return sync.push(project, vim.tbl_map(function(item) return item.rel end, items), "compare", function(done, total)
+              if total > 20 then echo(("Pushed %d of %d"):format(done, total)) end
+            end)
+          end)
+        end)
+      end,
+      on_refresh = function()
+        if busy then return util.notify("Still working", WARN) end
+        busy = true
+        echo("Comparing with remote...")
+        background("Compare", function()
+          local ok, found = pcall(run_compare)
+          busy = false
+          if not ok then error(found, 0) end
+          if not found then return end
+          if not list.is_open() then return forget(found) end
+          forget(result)
+          result = found
+          if #result.items == 0 then
+            nothing_left(result)
+            list.close()
+          else
+            list.update(result.items)
+            echo("")
+          end
+        end)
+      end,
+      on_close = function() forget(result) end,
+    })
+  end
+
+  echo("Comparing with remote...")
+  background("Compare", function()
+    result = run_compare()
+    if not result then return end
+    if #result.items == 0 then
+      nothing_left(result)
+      return forget(result)
+    end
+    ui.wait_for_normal_mode()
+    echo("")
+    open()
+  end)
 end
+
+--- Compare a file or folder with the remote. Without a path, nothing happens.
+function M.diff(input)
+  input = vim.trim(input or "")
+  if input == "" then return end
+  local project = current_project()
+  if not project then return end
+  local rel, problem = resolve(project, input)
+  if not rel then return util.notify(problem, WARN) end
+  if is_trusted(project, true) then open_compare(project, rel) end
+end
+
+--- Local paths that start with lead, for the command line. One level at a time.
+function M.complete_path(lead)
+  local path = vim.b.sftp_sync_root or vim.bo.buftype == "" and vim.api.nvim_buf_get_name(0) or ""
+  local ok, project = pcall(project_of.find, path)
+  if not ok or not project then ok, project = pcall(project_of.find, vim.fn.getcwd()) end
+  if not ok or not project then return {} end
+  local folder, start = lead:match("^(.*/)([^/]*)$")
+  folder, start = folder or "", start or lead
+  if folder:find("^[/~]") or ("/" .. folder):find("/../", 1, true) then return {} end
+  local out = {}
+  for name, kind in vim.fs.dir(vim.fs.joinpath(project.root, folder)) do
+    local is_dir = kind == "directory"
+    if vim.startswith(name, start) and (is_dir or kind == "file") and not project.is_ignored(folder .. name, is_dir) then
+      out[#out + 1] = folder .. name .. (is_dir and "/" or "")
+    end
+  end
+  table.sort(out)
+  return out
+end
+
+-- other commands -------------------------------------------------------------------------------------------
 
 function M.toggle()
   M.options.upload_on_save = not M.options.upload_on_save
-  util.notify("Upload on save is " .. (M.options.upload_on_save and "on" or "off"))
+  util.notify("Push on write is " .. (M.options.upload_on_save and "on" or "off"))
 end
 
---- Forget the answer to "may files be sent", so that the question comes back.
+--- Show the log, newest line last.
+function M.log()
+  if not vim.uv.fs_stat(log.path()) then return util.notify("The log is empty") end
+  vim.cmd("tabedit " .. vim.fn.fnameescape(log.path()))
+  vim.cmd("silent edit")
+  vim.bo.readonly, vim.bo.modifiable, vim.bo.swapfile = true, false, false
+  vim.cmd("normal! G")
+end
+
+--- Forget the answer to the approval question, so that it comes back.
 function M.forget_approval()
-  local project = find(vim.bo.buftype == "" and vim.api.nvim_buf_get_name(0) or "") or find(vim.fn.getcwd())
-  if not project then
-    util.notify("No " .. project_of.CONFIG .. " found here", WARN)
-    return
-  end
+  local project = current_project()
+  if not project then return end
   state.set_trust(project, nil)
   refused[project.id] = nil
-  util.notify("This project is no longer approved for uploads")
+  util.notify("This project is no longer approved")
+end
+
+--- True when no push, pull or compare is running.
+function M.idle()
+  return comparing == 0 and sync.idle()
 end
 
 M.commands = {
-  sync = M.sync, upload = M.upload, download = M.download, download_folder = M.download_folder,
-  toggle = M.toggle, forget_approval = M.forget_approval,
+  push = M.push, pull = M.pull, diff = M.diff, toggle = M.toggle, log = M.log, forget_approval = M.forget_approval,
 }
 
-local DESCRIPTIONS = {
-  sync = "Sync all changes to the server", upload = "Upload this file", download = "Compare or download this file",
-  download_folder = "Compare or download a folder", toggle = "Toggle upload on save",
+local KEYS = {
+  push = { "<Cmd>SftpSync push<CR>", "Push this file (local -> remote)" },
+  pull = { "<Cmd>SftpSync pull<CR>", "Pull this file (remote -> local)" },
+  diff = { ":SftpSync diff ", "Compare a file or folder with remote" },
+  toggle = { "<Cmd>SftpSync toggle<CR>", "Toggle push on write" },
 }
 
 function M.setup(opts)
@@ -415,9 +421,10 @@ function M.setup(opts)
     ssh_options = M.options.ssh_options, connect_timeout = M.options.connect_timeout, timeout = M.options.timeout,
   }
   for name, lhs in pairs(M.options.keys) do
-    if lhs and DESCRIPTIONS[name] then
-      vim.keymap.set("n", lhs, M.commands[name] == M.download_folder and function() M.download_folder() end
-        or M.commands[name], { desc = DESCRIPTIONS[name] })
+    if not KEYS[name] then
+      util.notify(("Unknown name in keys: %s. Use push, pull, diff or toggle"):format(name), WARN)
+    elseif lhs then
+      vim.keymap.set("n", lhs, KEYS[name][1], { desc = KEYS[name][2] })
     end
   end
 
@@ -425,19 +432,19 @@ function M.setup(opts)
   vim.api.nvim_create_autocmd("BufWritePost", {
     group = group,
     callback = function(args)
-      if vim.bo[args.buf].buftype == "" then M.on_save(args.match) end
+      if vim.bo[args.buf].buftype == "" then M.on_write(args.match) end
     end,
   })
-  -- ":wq" must not cut off an upload
+  -- ":wq" must not cut off a push
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
-      if sync.idle() then return end
       leaving = true
-      vim.api.nvim_echo({ { "Finishing the upload... (Ctrl-C to stop)" } }, false, {})
+      if sync.idle() then return end
+      vim.api.nvim_echo({ { "Finishing the push... (Ctrl-C to stop)" } }, false, {})
       vim.cmd("redraw")
       if not vim.wait(30000, sync.idle, 20) then
-        vim.api.nvim_echo({ { "sftp-sync: the upload did not finish", "ErrorMsg" } }, true, {})
+        vim.api.nvim_echo({ { "sftp-sync: the push did not finish", "ErrorMsg" } }, true, {})
       end
     end,
   })

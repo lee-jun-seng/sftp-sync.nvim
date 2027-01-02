@@ -67,12 +67,12 @@ function M.compile(patterns)
     return ignored
   end
 
-  --- path is relative to the project folder.
-  return function(path)
+  --- path is relative to the project folder. is_dir: the path itself is a folder.
+  return function(path, is_dir)
     local start = 1
     while true do
       local slash = path:find("/", start, true)
-      if not slash then return decide(path, false) end
+      if not slash then return decide(path, is_dir or false) end
       if decide(path:sub(1, slash - 1), true) then return true end -- an ignored folder hides everything in it
       start = slash + 1
     end

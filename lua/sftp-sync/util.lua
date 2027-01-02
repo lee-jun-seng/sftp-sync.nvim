@@ -52,6 +52,11 @@ function M.realpath(path)
   return vim.fs.joinpath(M.realpath(parent), vim.fs.basename(path))
 end
 
+--- The text of a caught error.
+function M.message_of(err)
+  return type(err) == "table" and err.message or tostring(err)
+end
+
 function M.notify(msg, level)
   vim.notify(msg, level or vim.log.levels.INFO, { title = "sftp-sync" })
 end

@@ -5,7 +5,7 @@ local M = {}
 
 M.CONFIG = ".vscode/sftp.json"
 
--- Never sent, whatever sftp.json says: they hold private settings or Git's own data.
+-- Never sent, whatever sftp.json says: they hold private settings or internal data.
 local ALWAYS_IGNORED = { ".git", ".vscode", ".claude", ".DS_Store" }
 
 local cache = {}
@@ -84,24 +84,14 @@ function M.parse(text, root)
     port = port,
     key = raw.privateKeyPath and vim.fs.normalize(need_string(raw, "privateKeyPath")) or nil,
     remote = remote,
-    upload_on_save = raw.uploadOnSave ~= false,
+    upload_on_save = raw.uploadOnSave == true,
     has_password = raw.password ~= nil and raw.privateKeyPath == nil,
-    is_ignored = function(rel) return always(rel) or listed(rel) end,
+    is_ignored = function(rel, is_dir) return always(rel, is_dir) or listed(rel, is_dir) end,
     config_hash = util.hash(text),
     config_dir = root,
     id = util.hash(table.concat({ root, base, username or "", host, tostring(port or ""), remote }, "\n")),
     label = ("%s%s:%s"):format(username and username .. "@" or "", host, remote),
   }
-end
-
--- Another worktree inside the project folder is a different task. Its files do not belong on the server.
-local function in_other_worktree(start, root)
-  for dir in vim.iter({ { start }, vim.iter(vim.fs.parents(start)):totable() }):flatten() do
-    if dir == root or not util.inside(dir, root) then return false end
-    local link = util.read(dir .. "/.git") -- a file in a worktree, a folder in a normal clone
-    if link and link:find("/worktrees/", 1, true) then return true end
-  end
-  return false
 end
 
 --- The project that holds path, or nil. Raises { message = ... } for a broken sftp.json.
@@ -115,7 +105,6 @@ function M.find(path)
   local text = util.read(found)
   if not text then fail("cannot be read") end
   local root = vim.fs.dirname(vim.fs.dirname(found))
-  if in_other_worktree(start, root) then return nil end
   local hit = cache[root]
   if not hit or hit.text ~= text then
     hit = { text = text, project = M.parse(text, root) }

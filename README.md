@@ -1,28 +1,27 @@
 # sftp-sync.nvim
 
-Sync files with an SFTP server from Neovim, without overwriting other people's changes.
-
-It is made for a development server whose folder is shared by several people. Before it replaces or deletes a file there,
-it reads the server's copy. If somebody else changed that copy, it stops and shows both versions side by side.
+Push, pull and compare files with an SFTP server from Neovim.
 
 It reads the same `.vscode/sftp.json` as the VS Code SFTP extension, so there is nothing new to configure in a project.
 
+> **A push overwrites the remote file without a check.** If somebody else changed that file on the server, their version is
+> gone, and the plugin keeps no copy. Compare first when you share a server.
+
 ## What it does
 
-- Uploads a file when you save it, in the background.
-- Sends every new, changed and deleted file in one step, after showing you the list. This includes files that another
-  program changed, such as an AI coding tool.
-- Compares the current file or a whole folder with the server, and takes the server's copy when you say so.
-- `:wq` waits for the upload to finish.
+- **Push on write:** every write of a buffer (`:w`, `:wa`, `:wq`) uploads the file in the background. `:wq` waits for it.
+- **Push or pull** the current file.
+- **Compare** a file or a folder with the remote, check the files you want, then push or pull them.
+- It never deletes a file, on either side.
 
 ## Requirements
 
 - Neovim 0.11 or newer, built with LuaJIT (the normal builds are)
-- `sftp` (OpenSSH) and `git`
+- `sftp` (OpenSSH)
 - A login with an SSH key. If the key has a passphrase, add it to `ssh-agent` first. Passwords are not supported.
 - macOS or Linux
 
-Connect to the server once in a terminal before the first upload, so that SSH knows its identity.
+Connect to the server once in a terminal before the first push, so that SSH knows its identity.
 
 ## Installation
 
@@ -31,14 +30,17 @@ With [lazy.nvim](https://lazy.folke.io/):
 ```lua
 {
   "lee-jun-seng/sftp-sync.nvim",
-  event = "BufWritePre",
+  event = "VeryLazy",
   cmd = "SftpSync",
-  opts = {},
+  opts = {
+    keys = {
+      push = "<leader>zuP", -- this file, local -> remote
+      pull = "<leader>zup", -- this file, remote -> local
+      diff = "<leader>zud", -- then type a file or folder
+    },
+  },
 }
 ```
-
-If you set `keys` in `opts`, use `event = "VeryLazy"` instead, so that the keys exist from the start.
-See [examples/lazy.lua](examples/lazy.lua) for a complete example.
 
 ## Options
 
@@ -46,16 +48,9 @@ These are the defaults:
 
 ```lua
 opts = {
-  upload_on_save = true, -- in projects you approved
-  notify_success = true, -- a short line below after each upload
-  keys = {
-    -- none by default; for example:
-    -- sync = "<leader>uu",
-    -- upload = "<leader>uf",
-    -- download = "<leader>ud",
-    -- download_folder = "<leader>uD",
-    -- toggle = "<leader>ut",
-  },
+  upload_on_save = true, -- in approved projects that have "uploadOnSave": true in sftp.json
+  notify_success = true, -- a short line below after each push
+  keys = {}, -- push, pull, diff, toggle; no keys by default
   ssh_options = {}, -- extra options for ssh, such as "ProxyJump=gateway.example"
   connect_timeout = 10, -- seconds
   timeout = 120, -- seconds, for one group of files
@@ -72,78 +67,98 @@ opts = {
   "privateKeyPath": "~/.ssh/id_ed25519",
   "remotePath": "/srv/www/app",
   "uploadOnSave": true,
-  "ignore": [".vscode", ".git", "*.log"]
+  "ignore": [".vscode", ".git", ".env", "*.log"]
 }
 ```
 
-- `"uploadOnSave": false` turns off upload on save for this project.
+- Push on write needs `"uploadOnSave": true`. Without it, push and pull by hand still work.
+- `ignore` uses the rules of `.gitignore`. **The plugin does not read `.gitignore` itself**, so list private files such as
+  `.env` here.
 - `context`, and `profiles` with a `defaultProfile`, also work. Other settings of the VS Code extension are not used.
-- **Keep this file out of Git.** It says where your server is.
+- Keep this file out of version control. It says where your server is.
 
-The first upload in each project asks for your approval, because this file decides where your files go. The question comes
-back when the file changes.
+The first push, pull or compare in each project asks for your approval, because this file decides where your files go.
+The question comes back when the file changes.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `:SftpSync` or `:SftpSync sync` | List all changes, ask, then send them |
-| `:SftpSync upload` | Upload this file, and decide what to do if somebody changed it |
-| `:SftpSync download` | Compare this file with the server's copy |
-| `:SftpSync download_folder [folder]` | Compare a folder, and choose which files to take |
-| `:SftpSync toggle` | Turn upload on save on or off |
+| `:SftpSync push` | Push this file, local -> remote |
+| `:SftpSync pull` | Pull this file, remote -> local. Asks when they differ |
+| `:SftpSync diff <path>` | Compare a file or folder |
+| `:SftpSync toggle` | Turn push on write on or off |
+| `:SftpSync log` | Show what was pushed and pulled |
 | `:SftpSync forget_approval` | Ask for approval again in this project |
 
-In the list: `y` starts, `x` includes or excludes a file, `<CR>` shows the difference, `q` cancels.
+The path of `diff` starts from the project folder, and `<Tab>` completes local paths. `%` is the current file, and `.` the
+whole project. You can also type a path that exists only on the remote.
 
-In the left window of a comparison: `a` takes the server's copy, `o` sends yours, `q` closes. Both ask first.
-You can also merge by hand: change your file on the right, save it, then press `o` on the left.
+Reading a file again (`:e`, or "Load File" after another program changed it) does not push it. Use `:w` or
+`:SftpSync push` after that.
 
-## When is it safe to replace the server's copy?
+## The compare buffer
 
-Only when nobody's work can be lost. The server's copy must be one of these:
+```
+ x check | X check all | p pull (remote -> local) | P push (local -> remote) | Enter view diff | r refresh | q close
+---------------------------------------------------------------------------------------------------------------------
+ src/shop
+ 2 changed, 1 only local, 1 only remote, 2 checked
 
-- the version from your own last sync
-- a version that was committed on your current branch
-- the first part of your own upload that broke off
+ [x] changed      cart.php
+ [ ] changed      parts/menu.php
+ [x] only local   new.php
+ [ ] only remote  old.php
+```
 
-Everything else counts as somebody else's work, and you decide.
+| Key | What it does |
+|---|---|
+| `x` | Check or uncheck this file, and move down |
+| `X` | Check all files, or uncheck all |
+| `p` | Pull the checked files |
+| `P` | Push the checked files |
+| `<CR>` | Show both copies side by side, remote on the left. Both are read-only; `q` returns |
+| `r` | Compare again. This clears the checks |
+| `q` | Close |
 
-`:SftpSync` lists these files:
+- Nothing is checked at the start, and only checked files are pushed or pulled.
+- Each push and pull asks once, and says how many files it replaces.
+- A pull skips files that are only local. A push skips files that are only remote.
+- Finished files leave the list. A failed file stays, with the error.
+- The list is a snapshot. A pull writes the copy that was downloaded for the list, which is also the one that `<CR>` shows.
+- Files must be downloaded to compare them, so choose a small folder. Above 200 files it asks first.
 
-- files with uncommitted changes, also new ones
-- files changed by your own commits on this branch, since it left the closest main branch (`origin`'s default branch,
-  `main` or `master`). Your commits are the ones with your `user.email`; colleagues' commits are left out
-- files you synced before that are different now, for example after you switched branches
-
-A deleted file is only offered for deletion when Git knew it.
-
-## What is never sent
+## What is never synced
 
 - anything on the `ignore` list
 - `.git`, `.vscode`, `.claude` and `.DS_Store`
-- on save: files that Git ignores (`:SftpSync upload` can still send one)
-- other Git worktrees inside the project folder
-- links, and files reached through a link that leaves the project
+- local links, and files reached through a link that leaves the project
+
+## The log
+
+Each pushed or pulled file adds one line to `stdpath("state")/sftp-sync/sftp-sync.log`, readable only by you:
+
+```
+2027-01-02 14:03:11  PUSH  ok      write    ~/projects/shop/src/cart.php
+2027-01-02 14:03:40  PUSH  failed  write    ~/projects/shop/src/menu.php  Connection timed out
+2027-01-02 14:05:02  PULL  ok      compare  ~/projects/shop/src/new.php
+```
+
+It does not hold file contents, the server's name, your user name there, or the path of your key. At 1 MB it keeps the
+newest 100 lines.
 
 ## Limits
 
-- Two people who upload the same file at the same moment can still overwrite each other. The check and the upload are
-  separate steps, a fraction of a second apart.
-- File permissions are not synced. A new file gets the permissions of your local copy.
-- Empty folders are not created or removed.
-- Folder downloads never delete local files.
-
-## Private data
-
-The plugin remembers a checksum for each synced file. It also keeps a copy of every file it replaces after a question.
-Both are in `stdpath("state")/sftp-sync`, readable only by you. Delete the `backups` folder there when you no longer need it.
+- Deleted and renamed files leave their old copy on the remote.
+- Undo after a pull works while the file stays open, for files up to 10,000 lines (see `:help 'undoreload'`).
+- File permissions are not synced. A new remote file gets the permissions of your local copy.
+- Empty folders are not created.
 
 ## Tests
 
 ```sh
-tests/run.sh                 # all tests
-tests/run.sh "conflict"      # only tests with this in their name
+tests/run.sh           # all tests
+tests/run.sh "pull"    # only tests with this in their name
 ```
 
 The script starts a temporary SFTP server that only your own computer can reach, and removes it at the end. It never
