@@ -16,8 +16,15 @@ function M.wait_for_normal_mode()
   end
 end
 
+--- Like vim.fn.confirm, but clears the question, so that the next message does not wait for Enter.
+function M.ask(question, choices, default)
+  local answer = vim.fn.confirm(question, choices, default, "Question")
+  vim.cmd("redraw")
+  return answer
+end
+
 function M.confirm(question, yes)
-  return vim.fn.confirm(question, "&" .. yes .. "\n&Cancel", 2, "Question") == 1
+  return M.ask(question, "&" .. yes .. "\n&Cancel", 2) == 1
 end
 
 -- A new tab that shows buf, without the empty buffer that "tabnew" makes.
@@ -106,6 +113,7 @@ function M.list(opts)
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].filetype = "sftp-sync"
   vim.b[buf].sftp_sync_root = opts.root
+  vim.api.nvim_buf_set_name(buf, ("sftp-sync://%d/compare/%s"):format(buf, opts.title))
 
   local function render()
     local counts, checked = { changed = 0, ["only local"] = 0, ["only remote"] = 0 }, 0
@@ -142,6 +150,7 @@ function M.list(opts)
   local win = vim.api.nvim_get_current_win()
   vim.wo[win][0].cursorline = true
   vim.wo[win][0].wrap = false
+  vim.wo[win][0].number, vim.wo[win][0].relativenumber = false, false
   vim.api.nvim_win_set_cursor(win, { FIRST, 2 })
 
   local function hint()

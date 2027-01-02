@@ -57,10 +57,10 @@ local function is_trusted(project, ask)
   if answer == "yes" then return true end
   if not ask and (answer == "no" or refused[project.id]) then return false end
   if leaving then return false end
-  local choice = vim.fn.confirm(
+  local choice = ui.ask(
     ("sftp-sync: may files be exchanged between\n  local:  %s\n  remote: %s\nA push overwrites remote files without a check."):format(
       project.root, project.label),
-    "&Yes, always\n&Not now\nN&ever", 2, "Question")
+    "&Yes, always\n&Not now\nN&ever", 2)
   if choice == 1 then
     state.set_trust(project, "yes")
     return true
