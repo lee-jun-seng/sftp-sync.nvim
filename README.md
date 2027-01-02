@@ -145,6 +145,67 @@ Reading a file again (`:e`, or "Load File" after another program changed it) doe
 - The list is a snapshot. A pull writes the copy that was downloaded for the list, which is also the one that `<CR>` shows.
 - Files must be downloaded to compare them, so choose a small folder. Above 200 files it asks first.
 
+## Use it from a file explorer
+
+Three functions take a full path, so any plugin that knows the path under the cursor can use them:
+
+```lua
+local sftp = require("sftp-sync")
+sftp.push(path) -- one file, local -> remote
+sftp.pull(path) -- one file, remote -> local. Asks when they differ
+sftp.diff(path) -- compare a file or folder
+```
+
+- They follow the same rules as the commands: the approval, the ignore list, and only inside the current directory.
+- `push` and `pull` refuse a folder. Use `diff` for that, and check the files you want.
+- Without a path, `push` and `pull` use the current file.
+- They return at once and work in the background. While the plugin is off, they only show a message.
+
+[nvim-tree](https://github.com/nvim-tree/nvim-tree.lua):
+
+```lua
+require("nvim-tree").setup({
+  on_attach = function(buf)
+    local api = require("nvim-tree.api")
+    api.config.mappings.default_on_attach(buf) -- keep the normal keys
+    local function map(lhs, name)
+      vim.keymap.set("n", lhs, function()
+        local node = api.tree.get_node_under_cursor()
+        if node and node.absolute_path then require("sftp-sync")[name](node.absolute_path) end
+      end, { buffer = buf, desc = "SFTP " .. name })
+    end
+    map("<leader>zuP", "push")
+    map("<leader>zup", "pull")
+    map("<leader>zud", "diff")
+  end,
+})
+```
+
+[oil.nvim](https://github.com/stevearc/oil.nvim):
+
+```lua
+local function sftp(name)
+  return {
+    desc = "SFTP " .. name,
+    callback = function()
+      local oil = require("oil")
+      local dir, entry = oil.get_current_dir(), oil.get_cursor_entry()
+      if dir and entry then require("sftp-sync")[name](dir .. entry.name) end
+    end,
+  }
+end
+
+require("oil").setup({
+  keymaps = {
+    ["<leader>zuP"] = sftp("push"),
+    ["<leader>zup"] = sftp("pull"),
+    ["<leader>zud"] = sftp("diff"),
+  },
+})
+```
+
+Save your changes in oil first: a new name exists only after that.
+
 ## What is never synced
 
 - anything on the `ignore` list

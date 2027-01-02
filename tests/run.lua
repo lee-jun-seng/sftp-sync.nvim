@@ -532,6 +532,100 @@ test("pull of a file that is the same, or not on the remote", function()
   expect_note("is not on the remote")
 end)
 
+-- the functions for other plugins ---------------------------------------------------------------------------
+
+test("push(path) and pull(path) work on another file than the current one", function()
+  fresh()
+  open("a.php")
+  write(L .. "/sub/b c%.php", "mine\n")
+  plugin.push(L .. "/sub/b c%.php")
+  settle()
+  eq(read(R .. "/sub/b c%.php"), "mine\n")
+  write(R .. "/sub/b c%.php", "theirs\n")
+  write(R .. "/new.php", "only on the remote\n")
+  answers = { 1, 1 }
+  plugin.pull(L .. "/sub/b c%.php")
+  settle()
+  plugin.pull(L .. "/new.php")
+  settle()
+  eq(read(L .. "/sub/b c%.php"), "theirs\n")
+  eq(read(L .. "/new.php"), "only on the remote\n")
+  expect_question("replace sub/b c%.php?")
+  expect_question("create new.php?")
+  eq(read(R .. "/a.php"), "<?php\necho 1;\n", "the current file")
+end)
+
+test("push() and pull() without a path use the current file", function()
+  fresh()
+  open("a.php")
+  write(L .. "/a.php", "mine\n")
+  vim.cmd("silent edit!")
+  plugin.push()
+  settle()
+  eq(read(R .. "/a.php"), "mine\n")
+  write(R .. "/a.php", "theirs\n")
+  answers = { 1 }
+  plugin.pull()
+  settle()
+  eq(lines(), { "theirs" })
+  vim.cmd("enew | setlocal buftype=nofile") -- such as a file explorer
+  plugin.push()
+  expect_note("Push needs an open file")
+end)
+
+test("push(path) and pull(path) refuse folders, ignored files, files outside and unsaved edits", function()
+  fresh()
+  for _, name in ipairs({ "push", "pull" }) do
+    for path, text in pairs({
+      [L] = "Compare the folder instead", [L .. "/sub/"] = "Compare the folder instead",
+      [L .. "/debug.log"] = "ignore list", [WORK .. "/user_key"] = "outside Neovim's current directory",
+    }) do
+      notes = {}
+      plugin[name](path)
+      expect_note(text)
+    end
+  end
+  open("sub/b.php")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "not saved" })
+  open("a.php")
+  plugin.push(L .. "/sub/b.php")
+  expect_note("Save the file first")
+  settle()
+  eq(read(R .. "/sub/b.php"), "<?php\necho 2;\n")
+  eq(vim.fn.sort(vim.fn.readdir(R)), { "a.php", "sub" })
+end)
+
+test("push(path) asks for approval, and the functions only give a message while the plugin is off", function()
+  fresh({ trust = false })
+  answers = { 2 }
+  write(L .. "/a.php", "mine\n")
+  plugin.push(L .. "/a.php")
+  settle()
+  expect_question("may files be exchanged")
+  vim.cmd("cd " .. WORK)
+  for _, name in ipairs({ "push", "pull", "diff" }) do
+    notes = {}
+    plugin[name](L .. "/a.php")
+    expect_note("sftp-sync is off")
+  end
+  settle()
+  eq(read(R .. "/a.php"), "<?php\necho 1;\n")
+end)
+
+test("diff(path) compares a file or a folder", function()
+  fresh()
+  write(R .. "/sub/b.php", "theirs\n")
+  write(R .. "/a.php", "theirs\n")
+  plugin.diff(L .. "/sub/")
+  settle()
+  eq(listed(), { "[ ] changed b.php" })
+  keys("q")
+  plugin.diff(L .. "/a.php")
+  settle()
+  eq(#listed(), 1)
+  keys("q")
+end)
+
 -- the compare buffer ---------------------------------------------------------------------------------------
 
 local function four()

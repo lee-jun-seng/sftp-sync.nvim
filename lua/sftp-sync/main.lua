@@ -115,9 +115,14 @@ function M.on_write(path)
   if is_trusted(project) then push(project, rel, "write") end
 end
 
-local function current_file(what)
-  local path = vim.api.nvim_buf_get_name(0)
-  if vim.bo.buftype ~= "" or path == "" then return util.notify(what .. " needs an open file", WARN) end
+--- The project and relative path of one file, when it may be synced. Without a path: the current file.
+local function one_file(what, path)
+  if not path then
+    path = vim.api.nvim_buf_get_name(0)
+    if vim.bo.buftype ~= "" or path == "" then return util.notify(what .. " needs an open file", WARN) end
+  elseif vim.fn.isdirectory(path) == 1 then
+    return util.notify(what .. " takes one file. Compare the folder instead", WARN)
+  end
   local project, rel, broken = find(path)
   if broken then return end
   if not project then return no_project() end
@@ -127,19 +132,19 @@ local function current_file(what)
   if is_trusted(project, true) then return project, rel end
 end
 
---- Push the current file, local -> remote.
-function M.push()
-  local project, rel = current_file("Push")
+--- Push one file, local -> remote. Without a path: the current file.
+function M.push(path)
+  local project, rel = one_file("Push", path)
   if not project then return end
-  if vim.bo.modified then return util.notify("Save the file first", WARN) end
+  if has_unsaved(project, rel) then return util.notify("Save the file first", WARN) end
   push(project, rel, "key")
 end
 
 -- pull -----------------------------------------------------------------------------------------------------
 
---- Pull the current file, remote -> local.
-function M.pull()
-  local project, rel = current_file("Pull")
+--- Pull one file, remote -> local. Without a path: the current file.
+function M.pull(path)
+  local project, rel = one_file("Pull", path)
   if not project then return end
   background("Pull of " .. rel, function()
     local remote = sync.with_lock(project, function() return transport.fetch(project, rel) end)
@@ -335,8 +340,7 @@ end
 
 --- Compare a file or folder with the remote. Without a path, nothing happens.
 function M.diff(input)
-  input = vim.trim(input or "")
-  if input == "" then return end
+  if not input or input == "" then return end
   local project = current_project()
   if not project then return end
   local rel, problem = resolve(project, input)
@@ -393,7 +397,7 @@ function M.idle()
 end
 
 M.commands = {
-  push = M.push, pull = M.pull, diff = M.diff, toggle = M.toggle, log = M.log, forget_approval = M.forget_approval,
+  push = function() M.push() end, pull = function() M.pull() end, diff = M.diff, toggle = M.toggle, log = M.log, forget_approval = M.forget_approval,
 }
 
 --- Called each time the plugin turns on.

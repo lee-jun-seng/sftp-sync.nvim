@@ -62,6 +62,14 @@ local function off_message()
   return ("sftp-sync is off: no %s in %s"):format(config.file, vim.fn.fnamemodify(vim.fn.getcwd(), ":~"))
 end
 
+-- For other plugins, such as a file explorer. The path is a full path.
+for _, name in ipairs({ "push", "pull", "diff" }) do
+  M[name] = function(path)
+    if not is_on then return notify(off_message(), vim.log.levels.WARN) end
+    require("sftp-sync.main")[name](path)
+  end
+end
+
 local function run(args)
   local name, rest = args.args:match("^(%S+)%s*(.-)%s*$")
   if name == "reload" then
