@@ -1,4 +1,4 @@
--- Finds and checks a project's config file, .vscode/sftp.json by default.
+-- The project is Neovim's current directory. Its config file is .vscode/sftp.json by default.
 local util = require("sftp-sync.util")
 local ignore = require("sftp-sync.ignore")
 local M = {}
@@ -10,7 +10,7 @@ local ALWAYS_IGNORED = { ".git", ".vscode", ".claude", ".DS_Store" }
 
 local cache = {}
 
---- Look for another config file. path is relative to the project folder.
+--- Use another config file. path is relative to Neovim's current directory.
 function M.set_config(path)
   local clean = type(path) == "string" and vim.fs.normalize(path, { expand_env = false }) or ""
   if clean == "" or clean == "." or clean:find("^[/~]") or clean:find("%c") or ("/" .. clean .. "/"):find("/../", 1, true) then
@@ -96,7 +96,7 @@ function M.parse(text, root)
     upload_on_save = raw.uploadOnSave == true,
     has_password = raw.password ~= nil and raw.privateKeyPath == nil,
     is_ignored = function(rel, is_dir)
-      -- the config file itself says where the server is, also the one of a project in a subfolder
+      -- a config file says where the server is, also the one of another project in a subfolder
       return vim.endswith(base .. "/" .. rel, "/" .. M.CONFIG) or always(rel, is_dir) or listed(rel, is_dir)
     end,
     config_hash = util.hash(text),
@@ -106,22 +106,23 @@ function M.parse(text, root)
   }
 end
 
---- The project that holds path, or nil. Raises { message = ... } for a broken sftp.json.
+--- The project in Neovim's current directory, or nil when there is no config file: the plugin is then off.
+--- With a path, also returns the path relative to the project, or nil when it is outside.
+--- Raises { message = ... } for a broken config file.
 function M.find(path)
-  if path == "" or path:match("^[%w+.-]+://") then return nil end
-  local real = util.realpath(vim.fs.normalize(vim.fn.fnamemodify(path, ":p")):gsub("(.)/$", "%1"))
-  local start = vim.fn.isdirectory(real) == 1 and real or vim.fs.dirname(real)
-  local found = vim.fs.find(M.CONFIG, { path = start, upward = true, type = "file" })[1]
-  if not found then return nil end
-
-  local text = util.read(found)
+  local root = util.realpath(vim.fs.normalize(vim.fn.getcwd(), { expand_env = false }))
+  local config = vim.fs.joinpath(root, M.CONFIG)
+  local stat = vim.uv.fs_stat(config)
+  if not stat or stat.type ~= "file" then return nil end
+  local text = util.read(config)
   if not text then fail("cannot be read") end
-  local root = found:sub(1, -#M.CONFIG - 2)
   local hit = cache[root]
   if not hit or hit.text ~= text then
     hit = { text = text, project = M.parse(text, root) }
     cache[root] = hit
   end
+  if not path or path == "" or path:match("^[%w+.-]+://") then return hit.project end
+  local real = util.realpath((vim.fs.normalize(vim.fn.fnamemodify(path, ":p"), { expand_env = false }):gsub("(.)/$", "%1")))
   return hit.project, M.relative(hit.project, real)
 end
 

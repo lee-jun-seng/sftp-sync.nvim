@@ -10,7 +10,7 @@ local util = require("sftp-sync.util")
 local M = {}
 
 M.options = {
-  config_file = ".vscode/sftp.json", -- in the project folder
+  config_file = ".vscode/sftp.json", -- from Neovim's current directory
   upload_on_save = true, -- in approved projects that have "uploadOnSave": true in sftp.json
   notify_success = true, -- a short line below after each push
   keys = {}, -- push, pull, diff, toggle; no keys by default
@@ -41,7 +41,7 @@ local function background(what, fn)
   end)
 end
 
---- The project of a path, and the path relative to it. Shows a broken sftp.json; only once when quiet.
+--- The current project, and the path relative to it. Shows a broken sftp.json; only once when quiet.
 local function find(path, quiet)
   local ok, project, rel = pcall(project_of.find, path)
   if ok then return project, rel end
@@ -51,6 +51,10 @@ local function find(path, quiet)
     util.notify(text, ERROR)
   end
   return nil, nil, true
+end
+
+local function no_project()
+  util.notify(("sftp-sync is off: no %s in %s"):format(project_of.CONFIG, vim.fn.fnamemodify(vim.fn.getcwd(), ":~")), WARN)
 end
 
 local function is_trusted(project, ask)
@@ -124,9 +128,9 @@ local function current_file(what)
   if vim.bo.buftype ~= "" or path == "" then return util.notify(what .. " needs an open file", WARN) end
   local project, rel, broken = find(path)
   if broken then return end
-  if not project then return util.notify("No " .. project_of.CONFIG .. " found for this file", WARN) end
+  if not project then return no_project() end
   if not rel or project.is_ignored(rel) then
-    return util.notify("This file is on the ignore list, or outside the project", WARN)
+    return util.notify("This file is on the ignore list, or outside Neovim's current directory", WARN)
   end
   if is_trusted(project, true) then return project, rel end
 end
@@ -166,15 +170,8 @@ end
 -- compare --------------------------------------------------------------------------------------------------
 
 local function current_project()
-  local path = vim.api.nvim_buf_get_name(0)
-  local project, broken, _
-  if vim.b.sftp_sync_root then
-    project, _, broken = find(vim.b.sftp_sync_root)
-  elseif vim.bo.buftype == "" and path ~= "" then
-    project, _, broken = find(path)
-  end
-  if not project and not broken then project, _, broken = find(vim.fn.getcwd()) end
-  if not project and not broken then util.notify("No " .. project_of.CONFIG .. " found here", WARN) end
+  local project, _, broken = find()
+  if not project and not broken then no_project() end
   return project
 end
 
@@ -190,7 +187,7 @@ local function resolve(project, input)
     path = vim.fs.normalize(vim.fs.joinpath(project.root, input), { expand_env = false })
   end
   path = util.realpath((path:gsub("/%.$", ""):gsub("(.)/+$", "%1")))
-  if not util.inside(path, project.root) then return nil, "The path must be inside the project" end
+  if not util.inside(path, project.root) then return nil, "The path must be inside Neovim's current directory" end
   local rel = path == project.root and "" or path:sub(#project.root + 2)
   if rel:find("%c") then return nil, "This name holds a control character" end
   if rel ~= "" and (project.is_ignored(rel) or project.is_ignored(rel, true)) then return nil, "This path is on the ignore list" end
@@ -281,7 +278,7 @@ local function open_compare(project, top)
   local function open()
     list = ui.list({
       title = top == "" and vim.fs.basename(project.root) .. " (whole project)" or top,
-      root = project.config_dir, items = result.items,
+      items = result.items,
       on_view = function(item)
         ui.view(item.rel, item.remote and util.read(item.remote), item.status ~= "only remote" and read_local(project, item) or nil)
       end,
@@ -357,9 +354,7 @@ end
 
 --- Local paths that start with lead, for the command line. One level at a time.
 function M.complete_path(lead)
-  local path = vim.b.sftp_sync_root or vim.bo.buftype == "" and vim.api.nvim_buf_get_name(0) or ""
-  local ok, project = pcall(project_of.find, path)
-  if not ok or not project then ok, project = pcall(project_of.find, vim.fn.getcwd()) end
+  local ok, project = pcall(project_of.find)
   if not ok or not project then return {} end
   local folder, start = lead:match("^(.*/)([^/]*)$")
   folder, start = folder or "", start or lead

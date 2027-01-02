@@ -48,7 +48,7 @@ These are the defaults:
 
 ```lua
 opts = {
-  config_file = ".vscode/sftp.json", -- in the project folder, for example ".sftp.json"
+  config_file = ".vscode/sftp.json", -- from Neovim's current directory, for example ".sftp.json"
   upload_on_save = true, -- in approved projects that have "uploadOnSave": true in sftp.json
   notify_success = true, -- a short line below after each push
   keys = {}, -- push, pull, diff, toggle; no keys by default
@@ -58,7 +58,18 @@ opts = {
 }
 ```
 
-## The project's `.vscode/sftp.json`
+## The project folder
+
+**The project is always Neovim's current directory** (`:pwd`). The plugin looks for the config file there, and nowhere else:
+not in parent folders, and not next to the file you edit.
+
+- No config file there: the plugin is off. Writes push nothing, and the commands say so.
+- Files outside the current directory are never pushed or pulled.
+- After `:cd`, the new directory is the project.
+
+So start Neovim in the folder that holds `.vscode`.
+
+## The config file, `.vscode/sftp.json`
 
 ```json
 {
@@ -76,8 +87,7 @@ opts = {
 - `ignore` uses the rules of `.gitignore`. **The plugin does not read `.gitignore` itself**, so list private files such as
   `.env` here.
 - `context`, and `profiles` with a `defaultProfile`, also work. Other settings of the VS Code extension are not used.
-- To use another file, set `config_file`. Only that file is then read, in every project. The folder that holds it is the
-  project folder.
+- To use another file, set `config_file`. Only that file is then read, in every project.
 - Keep this file out of version control. It says where your server is.
 
 The first push, pull or compare in each project asks for your approval, because this file decides where your files go.

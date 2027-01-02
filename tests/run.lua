@@ -14,6 +14,7 @@ vim.fn.confirm = function(question)
   return answer
 end
 
+local PLUGIN = vim.fn.getcwd()
 vim.o.swapfile, vim.o.columns, vim.o.lines, vim.o.hidden = false, 120, 40, true
 local plugin = require("sftp-sync")
 plugin.setup({
@@ -75,6 +76,7 @@ local function fresh(opts)
   L, R = ("%s/local%d"):format(WORK, n), ("%s/remote%d"):format(WORK, n)
   vim.fn.mkdir(L, "p")
   vim.fn.mkdir(R, "p")
+  vim.cmd("cd " .. L)
   config(opts.config)
   for _, side in ipairs({ L, R }) do
     write(side .. "/a.php", "<?php\necho 1;\n")
@@ -197,15 +199,44 @@ test("a name typed in the wrong case does not create a second file", function()
   eq(read(R .. "/a.php"), "typed in capitals\n")
 end)
 
-test("projects without sftp.json are not affected", function()
+test("without a config file in the current directory, the plugin is off", function()
   fresh()
-  local other = WORK .. "/plain" .. n
-  write(other .. "/f.txt", "x\n")
-  vim.cmd("edit " .. other .. "/f.txt")
-  vim.cmd("silent write!")
+  for _, dir in ipairs({ L .. "/sub", vim.fs.dirname(L) }) do -- not searched: parent folders, and the file's own project
+    notes = {}
+    vim.cmd("cd " .. dir)
+    save("a.php", "x")
+    settle()
+    eq(notes, {})
+    eq(read(R .. "/a.php"), "<?php\necho 1;\n")
+    vim.cmd("SftpSync push")
+    expect_note("sftp-sync is off: no .vscode/sftp.json in")
+    notes = {}
+    vim.cmd("SftpSync pull")
+    diff("sub")
+    eq(#notes, 2)
+    eq(vim.fn.getcompletion("SftpSync diff ", "cmdline"), {})
+  end
+  vim.cmd("cd " .. L) -- and it is on again
+  save("a.php", "y")
   settle()
-  eq(notes, {})
-  eq(questions, {})
+  eq(read(R .. "/a.php"), "y\n")
+end)
+
+test("a file outside the current directory is not pushed, and a subfolder's own config file is not used", function()
+  fresh()
+  local other, remote = L, R
+  fresh()
+  vim.cmd("edit " .. other .. "/a.php")
+  vim.cmd("silent write!")
+  vim.cmd("SftpSync push")
+  settle()
+  expect_note("outside Neovim's current directory")
+  eq(read(R .. "/a.php"), "<?php\necho 1;\n")
+  write(L .. "/sub/.vscode/sftp.json", read(other .. "/.vscode/sftp.json"))
+  save("sub/b.php", "mine")
+  settle()
+  eq(read(R .. "/sub/b.php"), "mine\n")
+  eq(vim.uv.fs_stat(remote .. "/b.php"), nil)
 end)
 
 test("a file reached through a link that leaves the project is not sent", function()
@@ -646,7 +677,7 @@ test("compare paths: %, remote only, missing, outside, ignored, empty, whole pro
   for _, outside in ipairs({ "../", "sub/../../x", "/etc" }) do
     notes = {}
     diff(outside)
-    expect_note("must be inside the project")
+    expect_note("must be inside Neovim's current directory")
   end
   diff(".vscode")
   expect_note("ignore list")
@@ -717,7 +748,7 @@ test("compare never reads or writes through a link that leaves the project", fun
   eq(read(outside .. "/f.php"), "outside\n")
   eq(read(outside .. "/g.php"), nil)
   diff("sub/link")
-  expect_note("must be inside the project")
+  expect_note("must be inside Neovim's current directory")
 end)
 
 test("the key hints fit the window", function()
@@ -860,7 +891,7 @@ test("config_file: another name or folder, never pushed, and a bad path is refus
     end)
     project_of.set_config(".vscode/sftp.json")
     if not ok then error(err, 0) end
-    eq(project_of.find(L .. "/a.php"), nil, "the default does not find it")
+    eq(project_of.find(), nil, "the default does not find it")
   end
 end)
 
@@ -873,8 +904,8 @@ test("leaving Neovim waits for the push", function()
     vim.cmd("edit %s/a.php")
     vim.api.nvim_buf_set_lines(0, 0, -1, false, { "saved while leaving" })
     vim.cmd("wq")
-  ]]):format(vim.fn.getcwd(), WORK, L))
-  local result = vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "-n", "-S", script }, { text = true, timeout = 30000 }):wait()
+  ]]):format(PLUGIN, WORK, L))
+  local result = vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "-n", "-S", script }, { cwd = L, text = true, timeout = 30000 }):wait()
   eq(result.code, 0, result.stderr)
   eq(read(R .. "/a.php"), "saved while leaving\n")
 end)

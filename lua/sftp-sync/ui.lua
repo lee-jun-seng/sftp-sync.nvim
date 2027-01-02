@@ -105,14 +105,13 @@ local COLOURS = { ["changed"] = "DiagnosticInfo", ["only local"] = "DiagnosticOk
 local FIRST = 4 -- the line of the first file
 
 --- The compare buffer, in its own tab.
---- opts: title, root, items, and the actions on_view(item), on_pull(items), on_push(items), on_refresh(), on_close().
+--- opts: title, items, and the actions on_view(item), on_pull(items), on_push(items), on_refresh(), on_close().
 --- Returns { update(items), close(), is_open() }.
 function M.list(opts)
   local items, list = opts.items, {}
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].filetype = "sftp-sync"
-  vim.b[buf].sftp_sync_root = opts.root
   vim.api.nvim_buf_set_name(buf, ("sftp-sync://%d/compare/%s"):format(buf, opts.title))
 
   local function render()
