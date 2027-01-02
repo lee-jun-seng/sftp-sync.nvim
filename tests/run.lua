@@ -76,8 +76,8 @@ local function fresh(opts)
   L, R = ("%s/local%d"):format(WORK, n), ("%s/remote%d"):format(WORK, n)
   vim.fn.mkdir(L, "p")
   vim.fn.mkdir(R, "p")
-  vim.cmd("cd " .. L)
   config(opts.config)
+  vim.cmd("cd " .. L)
   for _, side in ipairs({ L, R }) do
     write(side .. "/a.php", "<?php\necho 1;\n")
     write(side .. "/sub/b.php", "<?php\necho 2;\n")
@@ -220,6 +220,74 @@ test("without a config file in the current directory, the plugin is off", functi
   save("a.php", "y")
   settle()
   eq(read(R .. "/a.php"), "y\n")
+end)
+
+test("turns on and off with the directory: keys, write hook and commands", function()
+  fresh()
+  local plain = WORK .. "/plain" .. n
+  vim.fn.mkdir(plain, "p")
+  plugin.setup({ keys = { push = "<leader>zuP", diff = "<leader>zud" } })
+  local function state_now()
+    return { plugin.is_on(), vim.fn.maparg("<leader>zuP", "n") ~= "", vim.fn.maparg("<leader>zud", "n") ~= "",
+      #vim.api.nvim_get_autocmds({ event = "BufWritePost", group = "sftp-sync-write" }) }
+  end
+  local on, off = { true, true, true, 1 }, { false, false, false, 0 }
+  eq(state_now(), on)
+  vim.cmd("cd " .. plain)
+  eq(state_now(), off)
+  eq(vim.fn.getcompletion("SftpSync ", "cmdline"), { "reload" })
+  vim.cmd("cd " .. L)
+  eq(state_now(), on)
+
+  vim.cmd("tabnew")
+  vim.cmd("tcd " .. plain) -- a tab with its own directory
+  eq(state_now(), off)
+  vim.cmd("tabprevious")
+  eq(state_now(), on)
+  vim.cmd("tabnext")
+  eq(state_now(), off)
+  vim.cmd("tabclose")
+  eq(state_now(), on)
+
+  vim.cmd("cd " .. plain)
+  write(plain .. "/.vscode/sftp.json", read(L .. "/.vscode/sftp.json")) -- made while Neovim is open
+  eq(state_now(), off)
+  vim.cmd("SftpSync reload")
+  eq(state_now(), on)
+  vim.fn.delete(plain .. "/.vscode", "rf")
+  vim.cmd("SftpSync reload")
+  eq(state_now(), off)
+  expect_note("sftp-sync is off")
+
+  vim.keymap.set("n", "<leader>zuP", "x", { desc = "somebody else's" })
+  vim.cmd("cd " .. L)
+  vim.keymap.set("n", "<leader>zuP", "x", { desc = "somebody else's" })
+  vim.cmd("cd " .. plain)
+  eq(vim.fn.maparg("<leader>zuP", "n"), "x", "a key that was mapped again is not removed")
+  vim.keymap.del("n", "<leader>zuP")
+  plugin.setup({ keys = { push = false, diff = false } })
+end)
+
+test("the main code is not loaded in a directory without the config file", function()
+  fresh()
+  local script = WORK .. "/unused.lua"
+  write(script, ([[
+    vim.opt.rtp:prepend(%q)
+    require("sftp-sync").setup({})
+    for name in pairs(package.loaded) do if name:find("^sftp%%-sync") then io.stdout:write(name .. "\n") end end
+    vim.cmd("qall!")
+  ]]):format(PLUGIN))
+  local result = vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "-n", "-S", script }, { cwd = WORK, text = true, timeout = 30000 }):wait()
+  eq(vim.fn.sort(vim.split(vim.trim(result.stdout), "\n")), { "sftp-sync", "sftp-sync.config" })
+end)
+
+test("a push that is running continues after the directory changes", function()
+  fresh()
+  save("a.php", "x")
+  vim.cmd("cd " .. WORK)
+  eq(plugin.is_on(), false)
+  settle()
+  eq(read(R .. "/a.php"), "x\n")
 end)
 
 test("a file outside the current directory is not pushed, and a subfolder's own config file is not used", function()
@@ -871,7 +939,9 @@ test("config_file: another name or folder, never pushed, and a bad path is refus
     fresh()
     write(L .. "/" .. name, read(L .. "/.vscode/sftp.json") .. "\n")
     vim.fn.delete(L .. "/.vscode", "rf")
-    project_of.set_config("./" .. name)
+    notes = {}
+    plugin.setup({ config_file = "./" .. name })
+    eq(notes, {})
     local ok, err = pcall(function()
       local project = project_of.find(L .. "/sub/b.php")
       eq(project.root, L)
@@ -885,11 +955,13 @@ test("config_file: another name or folder, never pushed, and a bad path is refus
       diff(".")
       expect_note("Same as remote")
       for _, bad in ipairs({ "", ".", "../sftp.json", "/etc/sftp.json", "~/sftp.json", 5 }) do
-        eq(pcall(project_of.set_config, bad), false, tostring(bad))
+        notes = {}
+        plugin.setup({ config_file = bad })
+        expect_note("config_file must be")
+        eq(plugin.is_on(), false)
       end
-      eq(project_of.CONFIG, name)
     end)
-    project_of.set_config(".vscode/sftp.json")
+    plugin.setup({ config_file = ".vscode/sftp.json" })
     if not ok then error(err, 0) end
     eq(project_of.find(), nil, "the default does not find it")
   end

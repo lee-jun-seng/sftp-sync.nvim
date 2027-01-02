@@ -49,4 +49,4 @@ done
 mkdir -p "$work/home" "$work/c"
 export XDG_CONFIG_HOME="$work/home/config" XDG_STATE_HOME="$work/home/state" XDG_DATA_HOME="$work/home/data" XDG_CACHE_HOME="$work/c"
 export SFTP_SYNC_TEST_DIR="$work" SFTP_SYNC_TEST_PORT="$port" SFTP_SYNC_TEST_FILTER="${1:-}"
-nvim --headless -u NONE -i NONE -n --cmd "set rtp^=$(pwd)" --cmd "runtime plugin/sftp-sync.lua" -c "lua dofile('tests/run.lua')" -c 'cquit!'
+nvim --headless -u NONE -i NONE -n --cmd "set rtp^=$(pwd)" -c "lua dofile('tests/run.lua')" -c 'cquit!'

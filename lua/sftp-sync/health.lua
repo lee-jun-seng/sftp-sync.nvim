@@ -9,7 +9,7 @@ function M.check()
   if not ok then
     health.error(type(project) == "table" and project.message or tostring(project))
   elseif not project then
-    health.info("No " .. require("sftp-sync.project").CONFIG .. " in Neovim's current directory, so the plugin is off here")
+    health.info("No " .. require("sftp-sync.config").file .. " in Neovim's current directory, so the plugin is off here")
   else
     health.ok("Project: " .. project.root)
     local trust = require("sftp-sync.state").trust(project)

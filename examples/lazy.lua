@@ -2,7 +2,6 @@
 return {
   "lee-jun-seng/sftp-sync.nvim",
   event = "VeryLazy",
-  cmd = "SftpSync",
   opts = {
     keys = {
       push = "<leader>zuP", -- this file, local -> remote

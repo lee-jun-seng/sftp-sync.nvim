@@ -1,26 +1,16 @@
 -- The project is Neovim's current directory. Its config file is .vscode/sftp.json by default.
+local config = require("sftp-sync.config")
 local util = require("sftp-sync.util")
 local ignore = require("sftp-sync.ignore")
 local M = {}
-
-M.CONFIG = ".vscode/sftp.json"
 
 -- Never sent, whatever sftp.json says: they hold private settings or internal data.
 local ALWAYS_IGNORED = { ".git", ".vscode", ".claude", ".DS_Store" }
 
 local cache = {}
 
---- Use another config file. path is relative to Neovim's current directory.
-function M.set_config(path)
-  local clean = type(path) == "string" and vim.fs.normalize(path, { expand_env = false }) or ""
-  if clean == "" or clean == "." or clean:find("^[/~]") or clean:find("%c") or ("/" .. clean .. "/"):find("/../", 1, true) then
-    error({ message = "config_file must be a path inside the project, such as \".sftp.json\"" }, 0)
-  end
-  M.CONFIG, cache = clean, {}
-end
-
 local function fail(msg)
-  error({ message = M.CONFIG .. ": " .. msg }, 0)
+  error({ message = config.file .. ": " .. msg }, 0)
 end
 
 local function need_string(raw, key)
@@ -97,7 +87,7 @@ function M.parse(text, root)
     has_password = raw.password ~= nil and raw.privateKeyPath == nil,
     is_ignored = function(rel, is_dir)
       -- a config file says where the server is, also the one of another project in a subfolder
-      return vim.endswith(base .. "/" .. rel, "/" .. M.CONFIG) or always(rel, is_dir) or listed(rel, is_dir)
+      return vim.endswith(base .. "/" .. rel, "/" .. config.file) or always(rel, is_dir) or listed(rel, is_dir)
     end,
     config_hash = util.hash(text),
     config_dir = root,
@@ -111,10 +101,10 @@ end
 --- Raises { message = ... } for a broken config file.
 function M.find(path)
   local root = util.realpath(vim.fs.normalize(vim.fn.getcwd(), { expand_env = false }))
-  local config = vim.fs.joinpath(root, M.CONFIG)
-  local stat = vim.uv.fs_stat(config)
+  local path_of_config = vim.fs.joinpath(root, config.file)
+  local stat = vim.uv.fs_stat(path_of_config)
   if not stat or stat.type ~= "file" then return nil end
-  local text = util.read(config)
+  local text = util.read(path_of_config)
   if not text then fail("cannot be read") end
   local hit = cache[root]
   if not hit or hit.text ~= text then

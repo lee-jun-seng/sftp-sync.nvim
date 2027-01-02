@@ -31,7 +31,6 @@ With [lazy.nvim](https://lazy.folke.io/):
 {
   "lee-jun-seng/sftp-sync.nvim",
   event = "VeryLazy",
-  cmd = "SftpSync",
   opts = {
     keys = {
       push = "<leader>zuP", -- this file, local -> remote
@@ -41,6 +40,8 @@ With [lazy.nvim](https://lazy.folke.io/):
   },
 }
 ```
+
+Without lazy.nvim, call `require("sftp-sync").setup({})`. Nothing happens before that.
 
 ## Options
 
@@ -63,9 +64,11 @@ opts = {
 **The project is always Neovim's current directory** (`:pwd`). The plugin looks for the config file there, and nowhere else:
 not in parent folders, and not next to the file you edit.
 
-- No config file there: the plugin is off. Writes push nothing, and the commands say so.
+- **The plugin is on** when the config file is there. Only then does it add its keys and its write hook.
+- **The plugin is off** when it is not there: no keys, no write hook, and most of its code is never loaded.
+- It checks once at startup, and again when the directory changes (`:cd`, `:tcd`, `:lcd`).
+- When you create or remove the config file while Neovim is open, run `:SftpSync reload`.
 - Files outside the current directory are never pushed or pulled.
-- After `:cd`, the new directory is the project.
 
 So start Neovim in the folder that holds `.vscode`.
 
@@ -103,6 +106,7 @@ The question comes back when the file changes.
 | `:SftpSync toggle` | Turn push on write on or off |
 | `:SftpSync log` | Show what was pushed and pulled |
 | `:SftpSync forget_approval` | Ask for approval again in this project |
+| `:SftpSync reload` | Look for the config file again. The only one that works while the plugin is off |
 
 The path of `diff` starts from the project folder, and `<Tab>` completes local paths. `%` is the current file, and `.` the
 whole project. You can also type a path that exists only on the remote.
