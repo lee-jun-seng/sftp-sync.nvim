@@ -1,6 +1,6 @@
 -- An example for lazy.nvim, with all keys
 return {
-  "lee-jun-seng/sftp-sync.nvim",
+  "ljseng/sftp-sync.nvim",
   event = "VeryLazy",
   opts = {
     keys = {

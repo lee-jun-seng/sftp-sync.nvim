@@ -29,7 +29,7 @@ With [lazy.nvim](https://lazy.folke.io/):
 
 ```lua
 {
-  "lee-jun-seng/sftp-sync.nvim",
+  "ljseng/sftp-sync.nvim",
   event = "VeryLazy",
   opts = {
     keys = {
