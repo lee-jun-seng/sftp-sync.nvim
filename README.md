@@ -243,3 +243,7 @@ tests/run.sh "pull"    # only tests with this in their name
 The script starts a temporary SFTP server that only your own computer can reach, and removes it at the end. It never
 connects to a real server. It needs `sshd` and `ssh-keygen`, which come with macOS and with the OpenSSH server package on
 Linux.
+
+## License
+
+[MIT](LICENSE)
